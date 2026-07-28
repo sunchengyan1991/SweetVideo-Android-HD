@@ -59,6 +59,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Sort
@@ -176,6 +177,8 @@ fun HomeScreen(
     onCacheVideo: (String) -> Unit,
     onCancelOfflineCache: (String) -> Unit,
     onRemoveOfflineCache: (String) -> Unit,
+    onMoveOfflineCaches: (Collection<String>) -> Unit,
+    onRemoveOfflineCaches: (Collection<String>) -> Unit,
     onPickSubtitle: (String) -> Unit,
     onRemoveSubtitle: (String) -> Unit,
     onOpenExternalPlayer: (String) -> Unit,
@@ -215,10 +218,13 @@ fun HomeScreen(
         BackHandler(
             enabled = drawerOpen ||
                 state.section == HomeSection.SETTINGS ||
+                state.section == HomeSection.CACHE_FILES ||
                 state.section == HomeSection.ABOUT
         ) {
             if (drawerOpen) {
                 closeDrawer()
+            } else if (state.section == HomeSection.CACHE_FILES) {
+                onSelectSection(HomeSection.SETTINGS)
             } else {
                 onSelectFolder(returnFolderId)
             }
@@ -248,6 +254,7 @@ fun HomeScreen(
                 onOpenMenu = { drawerOpen = true },
                 onSearchChange = onSearchChange,
                 onSelectFolder = onSelectFolder,
+                onSelectSection = onSelectSection,
                 onDisplayModeChange = onDisplayModeChange,
                 onSort = onSort,
                 onPlay = onPlay,
@@ -267,6 +274,8 @@ fun HomeScreen(
                 onKeepScreenOnChange = onKeepScreenOnChange,
                 onGestureControlChange = onGestureControlChange,
                 onShowHomeFolderChange = onShowHomeFolderChange,
+                onMoveOfflineCaches = onMoveOfflineCaches,
+                onRemoveOfflineCaches = onRemoveOfflineCaches,
                 compactLandscape = compactLandscape,
                 modifier = Modifier.weight(1f)
             )
@@ -1299,7 +1308,8 @@ private fun SweetSideBar(
                     SidebarItem(
                         icon = Icons.Rounded.Settings,
                         label = "设置",
-                        selected = state.section == HomeSection.SETTINGS,
+                        selected = state.section == HomeSection.SETTINGS ||
+                            state.section == HomeSection.CACHE_FILES,
                         onClick = { onSelectSection(HomeSection.SETTINGS) }
                     )
                     SidebarItem(
@@ -1363,6 +1373,7 @@ private fun MainPane(
     onOpenMenu: () -> Unit,
     onSearchChange: (String) -> Unit,
     onSelectFolder: (String) -> Unit,
+    onSelectSection: (HomeSection) -> Unit,
     onDisplayModeChange: (DisplayMode) -> Unit,
     onSort: (SortMode) -> Unit,
     onPlay: (VideoItem) -> Unit,
@@ -1382,6 +1393,8 @@ private fun MainPane(
     onKeepScreenOnChange: (Boolean) -> Unit,
     onGestureControlChange: (Boolean) -> Unit,
     onShowHomeFolderChange: (Boolean) -> Unit,
+    onMoveOfflineCaches: (Collection<String>) -> Unit,
+    onRemoveOfflineCaches: (Collection<String>) -> Unit,
     compactLandscape: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -1472,6 +1485,7 @@ private fun MainPane(
                 HomeSection.SETTINGS -> SettingsContent(
                     showBack = showMenu,
                     onBack = { onSelectFolder(returnFolderId) },
+                    onOpenCacheFiles = { onSelectSection(HomeSection.CACHE_FILES) },
                     darkTheme = state.darkTheme,
                     onThemeChange = onThemeChange,
                     displayMode = state.displayMode,
@@ -1482,6 +1496,13 @@ private fun MainPane(
                     onGestureControlChange = onGestureControlChange,
                     showHomeFolder = state.showHomeFolder,
                     onShowHomeFolderChange = onShowHomeFolderChange
+                )
+                HomeSection.CACHE_FILES -> CacheFilesContent(
+                    state = state,
+                    onBack = { onSelectSection(HomeSection.SETTINGS) },
+                    onPlay = onPlay,
+                    onMove = onMoveOfflineCaches,
+                    onRemove = onRemoveOfflineCaches
                 )
                 HomeSection.ABOUT -> AboutContent(
                     showBack = showMenu,
@@ -2012,7 +2033,8 @@ private fun DenseVideoItem(
                         ) {
                             Text(
                                 text = when (cacheStatus.state) {
-                                    OfflineCacheState.CACHED -> "已离线缓存"
+                                    OfflineCacheState.CACHED ->
+                                        "已离线缓存 · ${formatFileSize(cacheStatus.downloadedBytes)}"
                                     OfflineCacheState.DOWNLOADING -> cacheStatus.progress
                                         ?.let { "缓存中 ${(it * 100).toInt()}%" }
                                         ?: "缓存中"
@@ -2132,6 +2154,7 @@ private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
 private fun SettingsContent(
     showBack: Boolean,
     onBack: () -> Unit,
+    onOpenCacheFiles: () -> Unit,
     darkTheme: Boolean?,
     onThemeChange: (Boolean?) -> Unit,
     displayMode: DisplayMode,
@@ -2238,6 +2261,16 @@ private fun SettingsContent(
             }
         }
         item {
+            SettingsCard("存储") {
+                SettingsAction(
+                    icon = Icons.Rounded.Download,
+                    title = "缓存文件",
+                    subtitle = "查看、批量删除或移动已完成的离线缓存",
+                    onClick = onOpenCacheFiles
+                )
+            }
+        }
+        item {
             SettingsCard("播放器") {
                 SettingsToggle(
                     title = "播放时保持屏幕常亮",
@@ -2264,6 +2297,246 @@ private fun SettingsContent(
                     modifier = Modifier.padding(top = 8.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun CacheFilesContent(
+    state: SweetVideoUiState,
+    onBack: () -> Unit,
+    onPlay: (VideoItem) -> Unit,
+    onMove: (Collection<String>) -> Unit,
+    onRemove: (Collection<String>) -> Unit
+) {
+    val cachedVideos = state.videos.filter { video ->
+        state.offlineCacheStatuses[video.uri]?.state == OfflineCacheState.CACHED
+    }
+    val cachedUris = cachedVideos.mapTo(mutableSetOf()) { it.uri }
+    var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    LaunchedEffect(cachedUris) {
+        selectedUris = selectedUris.intersect(cachedUris)
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回设置")
+            }
+            Column(Modifier.weight(1f)) {
+                Text("缓存文件", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "${cachedVideos.size} 个视频 · ${
+                        formatFileSize(
+                            cachedVideos.sumOf {
+                                state.offlineCacheStatuses[it.uri]?.downloadedBytes ?: 0L
+                            }
+                        )
+                    }",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = selectedUris.isNotEmpty(),
+            enter = fadeIn(tween(170)) + slideInVertically(tween(220)) { -it / 2 },
+            exit = fadeOut(tween(130)) + slideOutVertically(tween(170)) { -it / 2 }
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        "已选 ${selectedUris.size} 个",
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f).padding(start = 8.dp)
+                    )
+                    TextButton(onClick = {
+                        selectedUris = if (selectedUris.size == cachedUris.size) {
+                            emptySet()
+                        } else {
+                            cachedUris
+                        }
+                    }) {
+                        Icon(Icons.Rounded.SelectAll, contentDescription = null)
+                        Text(
+                            if (selectedUris.size == cachedUris.size) "取消全选" else "全选",
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                    }
+                    TextButton(onClick = {
+                        onMove(selectedUris)
+                        selectedUris = emptySet()
+                    }) {
+                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
+                        Text("移动", modifier = Modifier.padding(start = 4.dp))
+                    }
+                    TextButton(onClick = { confirmDelete = true }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null)
+                        Text("删除", modifier = Modifier.padding(start = 4.dp))
+                    }
+                    IconButton(onClick = { selectedUris = emptySet() }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "退出多选")
+                    }
+                }
+            }
+        }
+
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val twoColumns = maxWidth >= 720.dp && maxWidth > maxHeight
+            when {
+                cachedVideos.isEmpty() -> Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxSize().padding(28.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = CircleShape,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.size(88.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(42.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        "还没有缓存完成的视频",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 20.dp)
+                    )
+                    Text(
+                        "在百度网盘视频的长按菜单中选择“离线缓存”",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+                else -> LazyVerticalGrid(
+                    columns = if (twoColumns) GridCells.Fixed(2) else GridCells.Fixed(1),
+                    contentPadding = PaddingValues(
+                        start = 14.dp,
+                        top = 10.dp,
+                        end = 14.dp,
+                        bottom = 24.dp
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(cachedVideos, key = { it.uri }) { video ->
+                        DenseVideoItem(
+                            video = video,
+                            cacheStatus = state.offlineCacheStatuses[video.uri],
+                            onPlay = onPlay,
+                            onLongPress = {
+                                selectedUris = selectedUris + video.uri
+                            },
+                            multiSelectMode = selectedUris.isNotEmpty(),
+                            selected = video.uri in selectedUris,
+                            onToggleSelection = { uri ->
+                                selectedUris = if (uri in selectedUris) {
+                                    selectedUris - uri
+                                } else {
+                                    selectedUris + uri
+                                }
+                            },
+                            wideGrid = twoColumns
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        GlassAlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除所选缓存？") },
+            text = {
+                Text(
+                    "只会删除 ${selectedUris.size} 个设备缓存文件，不会删除播放列表记录或百度网盘源视频。之后联网即可继续播放，也可以重新缓存。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val targets = selectedUris
+                    confirmDelete = false
+                    selectedUris = emptySet()
+                    onRemove(targets)
+                }) { Text("删除缓存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+private fun formatFileSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L ->
+        String.format(Locale.getDefault(), "%.1f GB", bytes / 1073741824.0)
+    bytes >= 1024L * 1024L ->
+        String.format(Locale.getDefault(), "%.0f MB", bytes / 1048576.0)
+    bytes >= 1024L -> "${bytes / 1024} KB"
+    else -> "$bytes B"
+}
+
+@Composable
+private fun SettingsAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(26.dp)
+            )
+            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                Text(title, fontWeight = FontWeight.SemiBold)
+                Text(
+                    subtitle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 3.dp)
+                )
+            }
+            Icon(
+                Icons.AutoMirrored.Rounded.ArrowForward,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

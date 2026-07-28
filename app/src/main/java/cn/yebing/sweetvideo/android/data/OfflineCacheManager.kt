@@ -4,6 +4,8 @@ import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.model.VideoItem
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +19,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 
 enum class OfflineCacheState {
     QUEUED,
@@ -37,8 +41,13 @@ data class OfflineCacheStatus(
             (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
         } else {
             null
-        }
+    }
 }
+
+data class OfflineCacheMoveResult(
+    val movedCount: Int,
+    val failedCount: Int
+)
 
 class OfflineCacheManager(context: Context) {
     private val appContext = context.applicationContext
@@ -59,10 +68,8 @@ class OfflineCacheManager(context: Context) {
     }
 
     fun cachedPlaybackUri(videoUri: String): String? {
-        val path = readCompleted().optString(videoUri)
-        if (path.isBlank()) return null
-        val file = File(path)
-        if (file.isFile && file.length() > 0) return Uri.fromFile(file).toString()
+        val location = completedLocation(readCompleted(), videoUri) ?: return null
+        if (locationSize(location) > 0) return normalizedLocation(location)
         removeCompleted(videoUri)
         return null
     }
@@ -139,10 +146,76 @@ class OfflineCacheManager(context: Context) {
     suspend fun removeCached(videoUri: String) = withContext(Dispatchers.IO) {
         cancel(videoUri)
         val completed = readCompleted()
-        completed.optString(videoUri).takeIf(String::isNotBlank)?.let { File(it).delete() }
+        completedLocation(completed, videoUri)?.let(::deleteLocation)
         completed.remove(videoUri)
         writeCompleted(completed)
         _statuses.value = _statuses.value - videoUri
+    }
+
+    suspend fun moveCachedFiles(
+        videoUris: Collection<String>,
+        destinationTreeUri: Uri,
+        titles: Map<String, String>
+    ): OfflineCacheMoveResult = withContext(Dispatchers.IO) {
+        val destinationDirectory =
+            DocumentFile.fromTreeUri(appContext, destinationTreeUri)
+                ?.takeIf { it.isDirectory && it.canWrite() }
+                ?: return@withContext OfflineCacheMoveResult(0, videoUris.size)
+        val completed = readCompleted()
+        var moved = 0
+        var failed = 0
+
+        videoUris.distinct().forEach { videoUri ->
+            val sourceLocation = completedLocation(completed, videoUri)
+            val input = sourceLocation?.let(::openLocationInputStream)
+            if (sourceLocation == null || input == null) {
+                failed++
+                return@forEach
+            }
+            val title = titles[videoUri]
+                ?: completedTitle(completed, videoUri)
+                ?: Uri.parse(sourceLocation).lastPathSegment
+                ?: "缓存视频.mp4"
+            val target = createUniqueFile(destinationDirectory, title)
+            if (target == null) {
+                input.close()
+                failed++
+                return@forEach
+            }
+            val copied = runCatching {
+                input.use { source ->
+                    val output = appContext.contentResolver.openOutputStream(target.uri, "w")
+                        ?: error("无法写入目标目录")
+                    output.use { destination -> source.copyTo(destination, DEFAULT_BUFFER_SIZE) }
+                }
+                locationSize(target.uri.toString()) > 0
+            }.getOrDefault(false)
+
+            if (copied) {
+                deleteLocation(sourceLocation)
+                writeCompletedEntry(
+                    completed = completed,
+                    videoUri = videoUri,
+                    location = target.uri.toString(),
+                    title = title
+                )
+                val size = locationSize(target.uri.toString())
+                updateStatus(
+                    OfflineCacheStatus(
+                        videoUri = videoUri,
+                        state = OfflineCacheState.CACHED,
+                        downloadedBytes = size,
+                        totalBytes = size
+                    )
+                )
+                moved++
+            } else {
+                runCatching { target.delete() }
+                failed++
+            }
+        }
+        writeCompleted(completed)
+        OfflineCacheMoveResult(moved, failed)
     }
 
     private fun reconcile() {
@@ -185,7 +258,12 @@ class OfflineCacheManager(context: Context) {
                         val path = metadata.optString("path")
                         val file = File(path)
                         if (file.isFile && file.length() > 0) {
-                            completed.put(videoUri, path)
+                            writeCompletedEntry(
+                                completed = completed,
+                                videoUri = videoUri,
+                                location = Uri.fromFile(file).toString(),
+                                title = metadata.optString("title").ifBlank { file.name }
+                            )
                             updateStatus(
                                 OfflineCacheStatus(
                                     videoUri,
@@ -248,8 +326,9 @@ class OfflineCacheManager(context: Context) {
         var changed = false
         val statuses = _statuses.value.toMutableMap()
         completed.keys().asSequence().toList().forEach { videoUri ->
-            val file = File(completed.optString(videoUri))
-            if (!file.isFile || file.length() <= 0) {
+            val location = completedLocation(completed, videoUri)
+            val size = location?.let(::locationSize) ?: 0L
+            if (location == null || size <= 0) {
                 completed.remove(videoUri)
                 statuses.remove(videoUri)
                 changed = true
@@ -257,8 +336,8 @@ class OfflineCacheManager(context: Context) {
                 statuses[videoUri] = OfflineCacheStatus(
                     videoUri,
                     OfflineCacheState.CACHED,
-                    file.length(),
-                    file.length()
+                    size,
+                    size
                 )
             }
         }
@@ -270,13 +349,14 @@ class OfflineCacheManager(context: Context) {
         val result = mutableMapOf<String, OfflineCacheStatus>()
         val completed = readCompleted()
         completed.keys().forEach { videoUri ->
-            val file = File(completed.optString(videoUri))
-            if (file.isFile && file.length() > 0) {
+            val location = completedLocation(completed, videoUri)
+            val size = location?.let(::locationSize) ?: 0L
+            if (size > 0) {
                 result[videoUri] = OfflineCacheStatus(
                     videoUri,
                     OfflineCacheState.CACHED,
-                    file.length(),
-                    file.length()
+                    size,
+                    size
                 )
             }
         }
@@ -311,6 +391,109 @@ class OfflineCacheManager(context: Context) {
         completed.remove(videoUri)
         writeCompleted(completed)
         _statuses.value = _statuses.value - videoUri
+    }
+
+    private fun completedLocation(completed: JSONObject, videoUri: String): String? {
+        return when (val value = completed.opt(videoUri)) {
+            is JSONObject -> value.optString("location").takeIf(String::isNotBlank)
+            is String -> value.takeIf(String::isNotBlank)
+            else -> null
+        }
+    }
+
+    private fun completedTitle(completed: JSONObject, videoUri: String): String? =
+        completed.optJSONObject(videoUri)
+            ?.optString("title")
+            ?.takeIf(String::isNotBlank)
+
+    private fun writeCompletedEntry(
+        completed: JSONObject,
+        videoUri: String,
+        location: String,
+        title: String
+    ) {
+        completed.put(
+            videoUri,
+            JSONObject()
+                .put("location", location)
+                .put("title", title)
+                .put("cachedAt", System.currentTimeMillis())
+        )
+    }
+
+    private fun normalizedLocation(value: String): String {
+        val uri = Uri.parse(value)
+        return if (uri.scheme.isNullOrBlank()) Uri.fromFile(File(value)).toString() else value
+    }
+
+    private fun locationSize(value: String): Long {
+        val uri = Uri.parse(value)
+        if (uri.scheme.isNullOrBlank() || uri.scheme == "file") {
+            val file = File(uri.path ?: value)
+            return if (file.isFile) file.length() else 0L
+        }
+        if (uri.scheme != "content") return 0L
+        val queried = runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use 0L
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+        if (queried > 0) return queried
+        return runCatching {
+            appContext.contentResolver.openAssetFileDescriptor(uri, "r")
+                ?.use { it.length.coerceAtLeast(0L) }
+                ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun openLocationInputStream(value: String): InputStream? {
+        val uri = Uri.parse(value)
+        return runCatching {
+            if (uri.scheme.isNullOrBlank() || uri.scheme == "file") {
+                FileInputStream(File(uri.path ?: value))
+            } else {
+                appContext.contentResolver.openInputStream(uri)
+            }
+        }.getOrNull()
+    }
+
+    private fun deleteLocation(value: String): Boolean {
+        val uri = Uri.parse(value)
+        return runCatching {
+            if (uri.scheme.isNullOrBlank() || uri.scheme == "file") {
+                File(uri.path ?: value).delete()
+            } else {
+                DocumentFile.fromSingleUri(appContext, uri)?.delete() == true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun createUniqueFile(directory: DocumentFile, title: String): DocumentFile? {
+        val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank {
+            "缓存视频.mp4"
+        }
+        val base = safeTitle.substringBeforeLast('.', safeTitle)
+        val extension = safeTitle.substringAfterLast('.', "")
+        val mimeType = videoMimeType(extension.lowercase())
+        var candidate = safeTitle
+        var suffix = 2
+        while (directory.findFile(candidate) != null) {
+            candidate = if (extension.isBlank()) {
+                "$base ($suffix)"
+            } else {
+                "$base ($suffix).$extension"
+            }
+            suffix++
+        }
+        return runCatching { directory.createFile(mimeType, candidate) }.getOrNull()
     }
 
     private fun readPending(): JSONObject = runCatching {
