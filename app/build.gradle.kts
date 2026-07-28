@@ -1,8 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { stream -> load(stream) }
+}
+
+fun localString(name: String, fallback: String = ""): String =
+    localProperties.getProperty(name, fallback)
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
 
 android {
     namespace = "cn.yebing.sweetvideo.android"
@@ -13,8 +25,18 @@ android {
         applicationId = "cn.yebing.sweetvideo.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.5.4-hd"
+        versionCode = 12
+        versionName = "1.7.0-hd"
+        buildConfigField(
+            "String",
+            "BAIDU_APP_KEY",
+            "\"${localString("BAIDU_APP_KEY")}\""
+        )
+        buildConfigField(
+            "String",
+            "BAIDU_REDIRECT_URI",
+            "\"${localString("BAIDU_REDIRECT_URI", "oob")}\""
+        )
 
         vectorDrawables {
             useSupportLibrary = true
@@ -63,6 +85,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.media3:media3-exoplayer:1.6.1")
+    implementation("androidx.media3:media3-datasource:1.6.1")
+    implementation("androidx.media3:media3-database:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 

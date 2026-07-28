@@ -15,7 +15,12 @@ data class VideoItem(
     val folder: String = "首页",
     val subtitleUri: String? = null,
     val positionMs: Long = 0,
-    val lastPlayedAt: Long = 0
+    val lastPlayedAt: Long = 0,
+    val sourceType: VideoSourceType = VideoSourceType.LOCAL,
+    val remoteFileId: Long? = null,
+    val remotePath: String? = null,
+    val thumbnailUrl: String? = null,
+    val playbackUri: String? = null
 ) {
     val progress: Float
         get() = if (durationMs > 0) {
@@ -46,6 +51,11 @@ data class VideoItem(
             sizeBytes > 0 -> "${sizeBytes / 1024} KB"
             else -> "未知大小"
         }
+}
+
+enum class VideoSourceType {
+    LOCAL,
+    BAIDU_NETDISK
 }
 
 fun formatDuration(durationMs: Long): String {

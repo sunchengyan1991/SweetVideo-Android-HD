@@ -1,0 +1,6 @@
+# Android SDK location
+sdk.dir=/path/to/Android/sdk
+
+# Baidu Netdisk Open Platform. AppSecret must never be placed in the Android app.
+BAIDU_APP_KEY=your_baidu_app_key
+BAIDU_REDIRECT_URI=oob

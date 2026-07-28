@@ -3,6 +3,7 @@
 local.properties
 **/build/
 captures/
+dist/
 .externalNativeBuild/
 .cxx/
 *.iml

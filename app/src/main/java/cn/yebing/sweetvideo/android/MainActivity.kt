@@ -15,9 +15,11 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.yebing.sweetvideo.android.ui.HomeScreen
+import cn.yebing.sweetvideo.android.ui.BaiduCloudPickerDialog
 import cn.yebing.sweetvideo.android.ui.PlayerScreen
 import cn.yebing.sweetvideo.android.ui.theme.SweetVideoTheme
 
@@ -34,6 +36,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
+            var baiduPickerOpen by remember { mutableStateOf(false) }
 
             LaunchedEffect(incomingVideoUri, state.isLoading) {
                 val uri = incomingVideoUri ?: return@LaunchedEffect
@@ -99,7 +102,9 @@ class MainActivity : ComponentActivity() {
                         gestureControl = state.gestureControl,
                         onBack = viewModel::closePlayer,
                         onSaveProgress = viewModel::saveProgress,
-                        onFlushProgress = viewModel::flushProgress
+                        onFlushProgress = viewModel::flushProgress,
+                        onPlayVideo = viewModel::play,
+                        onRetryCloudPlayback = viewModel::retryCloudPlayback
                     )
                 } else {
                     HomeScreen(
@@ -132,6 +137,7 @@ class MainActivity : ComponentActivity() {
                             pickAudio.launch(arrayOf("audio/*", "application/ogg"))
                         },
                         onPickFolder = { pickFolder.launch(null) },
+                        onPickBaiduNetdisk = { baiduPickerOpen = true },
                         onCreateFolder = viewModel::createFolder,
                         onRenameFolder = viewModel::renameFolder,
                         onMoveFolder = viewModel::moveFolder,
@@ -144,6 +150,10 @@ class MainActivity : ComponentActivity() {
                         onSelectAllVideos = viewModel::selectAllVisibleVideos,
                         onClearMultiSelect = viewModel::clearMultiSelect,
                         onRemoveSelectedVideos = viewModel::removeSelectedVideos,
+                        onCacheSelectedVideos = viewModel::cacheSelectedVideos,
+                        onCacheVideo = viewModel::cacheVideo,
+                        onCancelOfflineCache = viewModel::cancelOfflineCache,
+                        onRemoveOfflineCache = viewModel::removeOfflineCache,
                         onPickSubtitle = { videoUri ->
                             pendingSubtitleVideoUri = videoUri
                             pickSubtitle.launch(
@@ -164,6 +174,15 @@ class MainActivity : ComponentActivity() {
                         onGestureControlChange = viewModel::setGestureControl,
                         onShowHomeFolderChange = viewModel::setShowHomeFolder
                     )
+                    if (baiduPickerOpen) {
+                        BaiduCloudPickerDialog(
+                            onDismiss = { baiduPickerOpen = false },
+                            onImport = { files ->
+                                baiduPickerOpen = false
+                                viewModel.addBaiduVideos(files)
+                            }
+                        )
+                    }
                 }
             }
         }

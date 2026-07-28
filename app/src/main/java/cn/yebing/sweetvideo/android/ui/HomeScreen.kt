@@ -6,6 +6,7 @@
 package cn.yebing.sweetvideo.android.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -126,13 +128,18 @@ import cn.yebing.sweetvideo.android.HomeSection
 import cn.yebing.sweetvideo.android.R
 import cn.yebing.sweetvideo.android.SortMode
 import cn.yebing.sweetvideo.android.SweetVideoUiState
+import cn.yebing.sweetvideo.android.data.OfflineCacheState
+import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.ui.theme.SweetTag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Date
 import java.util.Locale
 
@@ -152,6 +159,7 @@ fun HomeScreen(
     onPickDownloads: () -> Unit,
     onPickAudio: () -> Unit,
     onPickFolder: () -> Unit,
+    onPickBaiduNetdisk: () -> Unit,
     onCreateFolder: (String, String?) -> Unit,
     onRenameFolder: (String, String) -> Unit,
     onMoveFolder: (String, String?) -> Unit,
@@ -164,6 +172,10 @@ fun HomeScreen(
     onSelectAllVideos: () -> Unit,
     onClearMultiSelect: () -> Unit,
     onRemoveSelectedVideos: () -> Unit,
+    onCacheSelectedVideos: () -> Unit,
+    onCacheVideo: (String) -> Unit,
+    onCancelOfflineCache: (String) -> Unit,
+    onRemoveOfflineCache: (String) -> Unit,
     onPickSubtitle: (String) -> Unit,
     onRemoveSubtitle: (String) -> Unit,
     onOpenExternalPlayer: (String) -> Unit,
@@ -249,6 +261,7 @@ fun HomeScreen(
                 onClearMultiSelect = onClearMultiSelect,
                 onMoveSelectedVideos = { moveVideoUris = state.selectedVideoUris },
                 onRemoveSelectedVideos = { confirmBatchRemove = true },
+                onCacheSelectedVideos = onCacheSelectedVideos,
                 onNoticeShown = onNoticeShown,
                 onThemeChange = onThemeChange,
                 onKeepScreenOnChange = onKeepScreenOnChange,
@@ -333,6 +346,10 @@ fun HomeScreen(
                 onPickFolder = {
                     importOptionsOpen = false
                     onPickFolder()
+                },
+                onPickBaiduNetdisk = {
+                    importOptionsOpen = false
+                    onPickBaiduNetdisk()
                 }
             )
         }
@@ -414,6 +431,7 @@ fun HomeScreen(
         videoForActions?.let { video ->
             VideoActionSheet(
                 video = video,
+                cacheStatus = state.offlineCacheStatuses[video.uri],
                 onDismiss = { videoForActions = null },
                 onRename = {
                     videoForActions = null
@@ -450,6 +468,18 @@ fun HomeScreen(
                 onOpenLocation = {
                     videoForActions = null
                     onOpenFileLocation(video.uri)
+                },
+                onCache = {
+                    videoForActions = null
+                    onCacheVideo(video.uri)
+                },
+                onCancelCache = {
+                    videoForActions = null
+                    onCancelOfflineCache(video.uri)
+                },
+                onRemoveCache = {
+                    videoForActions = null
+                    onRemoveOfflineCache(video.uri)
                 }
             )
         }
@@ -483,21 +513,41 @@ fun HomeScreen(
                 onDismissRequest = { removeVideoTarget = null },
                 title = { Text("删除视频") },
                 text = {
-                    Text("可仅从播放器列表移除，也可尝试删除设备源文件。删除源文件需要系统授权，且无法撤销。")
+                    Text(
+                        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                            "将从流心播放器列表移除，不会删除百度网盘中的源视频。"
+                        } else {
+                            "可仅从播放器列表移除，也可尝试删除设备源文件。删除源文件需要系统授权，且无法撤销。"
+                        }
+                    )
                 },
                 confirmButton = {
                     TextButton(onClick = {
                         removeVideoTarget = null
-                        deleteSourceTarget = video
-                    }) { Text("删除源文件") }
+                        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                            onRemove(video.uri)
+                        } else {
+                            deleteSourceTarget = video
+                        }
+                    }) {
+                        Text(
+                            if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                                "从列表移除"
+                            } else {
+                                "删除源文件"
+                            }
+                        )
+                    }
                 },
                 dismissButton = {
                     Row {
                         TextButton(onClick = { removeVideoTarget = null }) { Text("取消") }
-                        TextButton(onClick = {
-                            removeVideoTarget = null
-                            onRemove(video.uri)
-                        }) { Text("仅从列表移除") }
+                        if (video.sourceType != VideoSourceType.BAIDU_NETDISK) {
+                            TextButton(onClick = {
+                                removeVideoTarget = null
+                                onRemove(video.uri)
+                            }) { Text("仅从列表移除") }
+                        }
                     }
                 }
             )
@@ -576,7 +626,8 @@ private fun ImportOptionsSheet(
     onPickDownloads: () -> Unit,
     onPickVideoLibrary: () -> Unit,
     onPickAudio: () -> Unit,
-    onPickFolder: () -> Unit
+    onPickFolder: () -> Unit,
+    onPickBaiduNetdisk: () -> Unit
 ) {
     GlassDialog(onDismissRequest = onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -611,6 +662,12 @@ private fun ImportOptionsSheet(
                 "递归扫描文件夹并保留目录结构",
                 onPickFolder
             )
+            SheetAction(
+                Icons.Rounded.Cloud,
+                "从百度网盘添加",
+                "无需下载，添加后可在播放器内直接观看并续播",
+                onPickBaiduNetdisk
+            )
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -637,6 +694,7 @@ private fun FolderActionSheet(
 @Composable
 private fun VideoActionSheet(
     video: VideoItem,
+    cacheStatus: OfflineCacheStatus?,
     onDismiss: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
@@ -646,7 +704,10 @@ private fun VideoActionSheet(
     onDetails: () -> Unit,
     onSubtitle: () -> Unit,
     onRemoveSubtitle: () -> Unit,
-    onOpenLocation: () -> Unit
+    onOpenLocation: () -> Unit,
+    onCache: () -> Unit,
+    onCancelCache: () -> Unit,
+    onRemoveCache: () -> Unit
 ) {
     PreviewMenuDialog(
         onDismissRequest = onDismiss,
@@ -658,13 +719,44 @@ private fun VideoActionSheet(
         }
         SheetAction(Icons.Rounded.Delete, "删除", null) { dismissThen(onRemove) }
         SheetAction(Icons.Rounded.SelectAll, "多选", null) { dismissThen(onMultiSelect) }
-        SheetAction(
-            Icons.AutoMirrored.Rounded.OpenInNew,
-            "使用其他播放器",
-            null,
-            { dismissThen(onExternalPlayer) }
-        )
+        if (video.sourceType == VideoSourceType.LOCAL) {
+            SheetAction(
+                Icons.AutoMirrored.Rounded.OpenInNew,
+                "使用其他播放器",
+                null,
+                { dismissThen(onExternalPlayer) }
+            )
+        }
         SheetAction(Icons.Rounded.Info, "详情", null) { dismissThen(onDetails) }
+        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+            when (cacheStatus?.state) {
+                OfflineCacheState.CACHED -> SheetAction(
+                    Icons.Rounded.CheckCircle,
+                    "已离线缓存",
+                    "点击删除本地缓存，网盘源文件不会受影响"
+                ) { dismissThen(onRemoveCache) }
+                OfflineCacheState.QUEUED, OfflineCacheState.DOWNLOADING -> {
+                    val progress = cacheStatus.progress
+                        ?.let { "${(it * 100).toInt()}%" }
+                        ?: "等待下载"
+                    SheetAction(
+                        Icons.Rounded.Download,
+                        "正在离线缓存",
+                        "$progress · 点击取消"
+                    ) { dismissThen(onCancelCache) }
+                }
+                OfflineCacheState.FAILED -> SheetAction(
+                    Icons.Rounded.Download,
+                    "重新离线缓存",
+                    cacheStatus.message
+                ) { dismissThen(onCache) }
+                null -> SheetAction(
+                    Icons.Rounded.Download,
+                    "离线缓存",
+                    "缓存完成后无需联网即可播放"
+                ) { dismissThen(onCache) }
+            }
+        }
         SheetAction(
             Icons.Rounded.Subtitles,
             if (video.subtitleUri == null) "导入字幕" else "更换字幕",
@@ -676,8 +768,10 @@ private fun VideoActionSheet(
                 dismissThen(onRemoveSubtitle)
             }
         }
-        SheetAction(Icons.Rounded.FolderOpen, "打开文件所在位置", null) {
-            dismissThen(onOpenLocation)
+        if (video.sourceType == VideoSourceType.LOCAL) {
+            SheetAction(Icons.Rounded.FolderOpen, "打开文件所在位置", null) {
+                dismissThen(onOpenLocation)
+            }
         }
         Spacer(Modifier.height(10.dp))
     }
@@ -687,7 +781,7 @@ private fun VideoActionSheet(
 private fun VideoActionPreview(video: VideoItem) {
     Column {
         VideoThumbnail(
-            video.uri,
+            video,
             Modifier.fillMaxWidth().height(180.dp)
         )
         Text(
@@ -915,7 +1009,14 @@ private fun VideoDetailsDialog(video: VideoItem, onDismiss: () -> Unit) {
                 DetailRow("大小", video.sizeText)
                 DetailRow("文件夹", video.folder)
                 DetailRow("字幕", if (video.subtitleUri == null) "未绑定" else "已绑定外挂字幕")
-                DetailRow("源位置", Uri.parse(video.uri).lastPathSegment ?: video.uri)
+                DetailRow(
+                    "源位置",
+                    if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                        "百度网盘 ${video.remotePath.orEmpty()}"
+                    } else {
+                        Uri.parse(video.uri).lastPathSegment ?: video.uri
+                    }
+                )
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
@@ -1275,6 +1376,7 @@ private fun MainPane(
     onClearMultiSelect: () -> Unit,
     onMoveSelectedVideos: () -> Unit,
     onRemoveSelectedVideos: () -> Unit,
+    onCacheSelectedVideos: () -> Unit,
     onNoticeShown: () -> Unit,
     onThemeChange: (Boolean?) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
@@ -1359,6 +1461,7 @@ private fun MainPane(
                                     selectedCount = state.selectedVideoUris.size,
                                     onSelectAll = onSelectAllVideos,
                                     onMove = onMoveSelectedVideos,
+                                    onCache = onCacheSelectedVideos,
                                     onRemove = onRemoveSelectedVideos,
                                     onCancel = onClearMultiSelect
                                 )
@@ -1447,6 +1550,7 @@ private fun SelectionBar(
     selectedCount: Int,
     onSelectAll: () -> Unit,
     onMove: () -> Unit,
+    onCache: () -> Unit,
     onRemove: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -1469,6 +1573,9 @@ private fun SelectionBar(
             }
             IconButton(enabled = selectedCount > 0, onClick = onMove) {
                 Icon(Icons.AutoMirrored.Rounded.DriveFileMove, "移动")
+            }
+            IconButton(enabled = selectedCount > 0, onClick = onCache) {
+                Icon(Icons.Rounded.Download, "批量离线缓存")
             }
             IconButton(enabled = selectedCount > 0, onClick = onRemove) {
                 Icon(Icons.Rounded.Delete, "移除")
@@ -1635,6 +1742,7 @@ private fun LibraryContent(
                 items(state.visibleVideos, key = { it.uri }) { video ->
                     VideoCard(
                         video = video,
+                        cacheStatus = state.offlineCacheStatuses[video.uri],
                         onPlay = onPlay,
                         onLongPress = onVideoLongPress,
                         multiSelectMode = state.multiSelectMode,
@@ -1657,6 +1765,7 @@ private fun LibraryContent(
                 items(state.visibleVideos, key = { it.uri }) { video ->
                     VideoListRow(
                         video = video,
+                        cacheStatus = state.offlineCacheStatuses[video.uri],
                         onPlay = onPlay,
                         onLongPress = onVideoLongPress,
                         multiSelectMode = state.multiSelectMode,
@@ -1747,6 +1856,7 @@ private fun EmptyLibrary(
 @Composable
 private fun VideoCard(
     video: VideoItem,
+    cacheStatus: OfflineCacheStatus?,
     onPlay: (VideoItem) -> Unit,
     onLongPress: (VideoItem) -> Unit,
     multiSelectMode: Boolean,
@@ -1756,6 +1866,7 @@ private fun VideoCard(
 ) {
     DenseVideoItem(
         video = video,
+        cacheStatus = cacheStatus,
         onPlay = onPlay,
         onLongPress = onLongPress,
         multiSelectMode = multiSelectMode,
@@ -1768,6 +1879,7 @@ private fun VideoCard(
 @Composable
 private fun VideoListRow(
     video: VideoItem,
+    cacheStatus: OfflineCacheStatus?,
     onPlay: (VideoItem) -> Unit,
     onLongPress: (VideoItem) -> Unit,
     multiSelectMode: Boolean,
@@ -1776,6 +1888,7 @@ private fun VideoListRow(
 ) {
     DenseVideoItem(
         video = video,
+        cacheStatus = cacheStatus,
         onPlay = onPlay,
         onLongPress = onLongPress,
         multiSelectMode = multiSelectMode,
@@ -1788,6 +1901,7 @@ private fun VideoListRow(
 @Composable
 private fun DenseVideoItem(
     video: VideoItem,
+    cacheStatus: OfflineCacheStatus?,
     onPlay: (VideoItem) -> Unit,
     onLongPress: (VideoItem) -> Unit,
     multiSelectMode: Boolean,
@@ -1843,7 +1957,7 @@ private fun DenseVideoItem(
                 ) {
                     Box {
                         VideoThumbnail(
-                            video.uri,
+                            video,
                             Modifier.size(width = thumbnailWidth, height = thumbnailHeight)
                         )
                         if (selected) {
@@ -1893,6 +2007,29 @@ private fun DenseVideoItem(
                             Spacer(Modifier.width(9.dp))
                             VideoProgressRing(video.progress)
                         }
+                        if (video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                            cacheStatus != null
+                        ) {
+                            Text(
+                                text = when (cacheStatus.state) {
+                                    OfflineCacheState.CACHED -> "已离线缓存"
+                                    OfflineCacheState.DOWNLOADING -> cacheStatus.progress
+                                        ?.let { "缓存中 ${(it * 100).toInt()}%" }
+                                        ?: "缓存中"
+                                    OfflineCacheState.QUEUED -> "等待缓存"
+                                    OfflineCacheState.FAILED -> "缓存失败"
+                                },
+                                color = if (cacheStatus.state == OfflineCacheState.FAILED) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1939,14 +2076,27 @@ private fun videoExtension(video: VideoItem): String {
 }
 
 @Composable
-private fun VideoThumbnail(uri: String, modifier: Modifier = Modifier) {
+private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var thumbnail by remember(uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uri) {
+    var thumbnail by remember(video.uri, video.thumbnailUrl) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(video.uri, video.thumbnailUrl) {
         thumbnail = withContext(Dispatchers.IO) {
+            video.thumbnailUrl?.let { value ->
+                runCatching {
+                    val connection = URL(value).openConnection() as HttpURLConnection
+                    try {
+                        connection.connectTimeout = 10_000
+                        connection.readTimeout = 15_000
+                        connection.setRequestProperty("User-Agent", "pan.baidu.com")
+                        BitmapFactory.decodeStream(connection.inputStream)
+                    } finally {
+                        connection.disconnect()
+                    }
+                }.getOrNull()?.let { return@withContext it }
+            }
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(context, Uri.parse(uri))
+                retriever.setDataSource(context, Uri.parse(video.uri))
                 retriever.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             } catch (_: Exception) {
                 null
@@ -2255,7 +2405,7 @@ private fun AboutContent(showBack: Boolean, onBack: () -> Unit) {
             modifier = Modifier.padding(top = 20.dp)
         )
         Text(
-            "Android 手机 / 平板适配版 · 1.5.4",
+            "Android 手机 / 平板适配版 · 1.7.0",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 6.dp)
         )
