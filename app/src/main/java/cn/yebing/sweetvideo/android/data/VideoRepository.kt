@@ -1,0 +1,619 @@
+package cn.yebing.sweetvideo.android.data
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
+import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
+import cn.yebing.sweetvideo.android.model.LibraryFolder
+import cn.yebing.sweetvideo.android.model.VideoItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+data class LibraryData(
+    val videos: List<VideoItem>,
+    val folders: List<LibraryFolder>
+)
+
+data class ImportResult(
+    val library: LibraryData,
+    val importedCount: Int = 0,
+    val reassignedCount: Int = 0,
+    val folderCount: Int = 0,
+    val failedDirectoryCount: Int = 0
+)
+
+data class CreateFolderResult(
+    val library: LibraryData,
+    val folder: LibraryFolder,
+    val created: Boolean
+)
+
+class VideoRepository(private val context: Context) {
+    private val preferences =
+        context.getSharedPreferences("sweet_video_library", Context.MODE_PRIVATE)
+
+    init {
+        File(context.filesDir, "folder_covers").deleteRecursively()
+    }
+
+    suspend fun loadLibrary(): LibraryData = withContext(Dispatchers.IO) {
+        loadLibraryInternal()
+    }
+
+    suspend fun addVideos(
+        uris: List<Uri>,
+        folderId: String = HOME_FOLDER_ID
+    ): ImportResult = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        val targetId = validFolderId(folderId, migrated.folders)
+        var imported = 0
+        var reassigned = 0
+
+        uris.distinctBy(Uri::toString).forEach { uri ->
+            val value = uri.toString()
+            val index = entries.indexOfFirst { it.uri == value }
+            if (index < 0) {
+                entries += StoredEntry(value, targetId)
+                imported++
+            } else if (entries[index].folderId != targetId) {
+                entries[index] = entries[index].copy(folderId = targetId)
+                reassigned++
+            }
+        }
+        writeEntries(entries)
+        ImportResult(
+            library = loadLibraryInternal(entries, migrated.folders),
+            importedCount = imported,
+            reassignedCount = reassigned
+        )
+    }
+
+    suspend fun createFolder(name: String, parentId: String?): CreateFolderResult =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val folders = migrated.folders.toMutableList()
+            val cleanName = name.trim()
+            val safeParentId = when {
+                parentId == null -> null
+                parentId == HOME_FOLDER_ID -> HOME_FOLDER_ID
+                folders.any { it.id == parentId } -> parentId
+                else -> null
+            }
+            val existing = folders.firstOrNull {
+                it.parentId == safeParentId && it.name.equals(cleanName, ignoreCase = true)
+            }
+            val folder = existing ?: LibraryFolder(
+                id = newFolderId(),
+                name = cleanName,
+                parentId = safeParentId
+            ).also(folders::add)
+            if (existing == null) writeFolders(folders)
+            CreateFolderResult(
+                library = loadLibraryInternal(migrated.entries, folders),
+                folder = folder,
+                created = existing == null
+            )
+        }
+
+    suspend fun renameFolder(folderId: String, name: String): Pair<LibraryData, Boolean> =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val folders = migrated.folders.toMutableList()
+            val index = folders.indexOfFirst { it.id == folderId }
+            val cleanName = name.trim()
+            if (index < 0 || folderId == HOME_FOLDER_ID || cleanName.isEmpty()) {
+                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+            }
+            val current = folders[index]
+            val duplicate = folders.any {
+                it.id != folderId && it.parentId == current.parentId &&
+                    it.name.equals(cleanName, ignoreCase = true)
+            }
+            if (duplicate) {
+                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+            }
+            folders[index] = current.copy(name = cleanName)
+            writeFolders(folders)
+            loadLibraryInternal(migrated.entries, folders) to true
+        }
+
+    suspend fun moveFolder(folderId: String, parentId: String?): Pair<LibraryData, Boolean> =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val folders = migrated.folders.toMutableList()
+            val index = folders.indexOfFirst { it.id == folderId }
+            if (index < 0 || folderId == HOME_FOLDER_ID) {
+                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+            }
+            val safeParentId = when {
+                parentId == null -> null
+                parentId == HOME_FOLDER_ID -> HOME_FOLDER_ID
+                folders.any { it.id == parentId } -> parentId
+                else -> null
+            }
+            var cursor = safeParentId
+            val visited = mutableSetOf<String>()
+            while (cursor != null && cursor != HOME_FOLDER_ID && visited.add(cursor)) {
+                if (cursor == folderId) {
+                    return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                }
+                cursor = folders.firstOrNull { it.id == cursor }?.parentId
+            }
+            val current = folders[index]
+            val duplicate = folders.any {
+                it.id != folderId && it.parentId == safeParentId &&
+                    it.name.equals(current.name, ignoreCase = true)
+            }
+            if (duplicate) {
+                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+            }
+            folders[index] = current.copy(parentId = safeParentId)
+            writeFolders(folders)
+            loadLibraryInternal(migrated.entries, folders) to true
+        }
+
+    suspend fun deleteFolder(folderId: String): LibraryData = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        val folderIds = mutableSetOf(folderId)
+        var changed: Boolean
+        do {
+            changed = false
+            migrated.folders.forEach { folder ->
+                if (folder.parentId in folderIds && folderIds.add(folder.id)) changed = true
+            }
+        } while (changed)
+        val deletedEntries = migrated.entries.filter { it.folderId in folderIds }
+        val folders = migrated.folders.filterNot { it.id in folderIds }
+        val entries = migrated.entries.filterNot { it.folderId in folderIds }
+        writeFolders(folders)
+        writeEntries(entries)
+        clearVideoState(deletedEntries.map { it.uri })
+        loadLibraryInternal(entries, folders)
+    }
+
+    suspend fun renameVideo(uri: String, title: String): Pair<LibraryData, Boolean> =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val entries = migrated.entries.toMutableList()
+            val index = entries.indexOfFirst { it.uri == uri }
+            val cleanTitle = title.trim()
+            if (index < 0 || cleanTitle.isEmpty()) {
+                return@withContext loadLibraryInternal(entries, migrated.folders) to false
+            }
+            entries[index] = entries[index].copy(customTitle = cleanTitle)
+            writeEntries(entries)
+            loadLibraryInternal(entries, migrated.folders) to true
+        }
+
+    suspend fun moveVideos(uris: Collection<String>, folderId: String): LibraryData =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val targetId = validFolderId(folderId, migrated.folders)
+            val values = uris.toSet()
+            val entries = migrated.entries.map { entry ->
+                if (entry.uri in values) entry.copy(folderId = targetId) else entry
+            }
+            writeEntries(entries)
+            loadLibraryInternal(entries, migrated.folders)
+        }
+
+    suspend fun setSubtitle(uri: String, subtitleUri: String?): LibraryData =
+        withContext(Dispatchers.IO) {
+            val migrated = readMigratedStorage()
+            val entries = migrated.entries.map { entry ->
+                if (entry.uri == uri) entry.copy(subtitleUri = subtitleUri) else entry
+            }
+            writeEntries(entries)
+            loadLibraryInternal(entries, migrated.folders)
+        }
+
+    suspend fun addFolder(
+        treeUri: Uri,
+        parentId: String = HOME_FOLDER_ID
+    ): ImportResult = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        val folders = migrated.folders.toMutableList()
+        val root = DocumentFile.fromTreeUri(context, treeUri)
+            ?: return@withContext ImportResult(loadLibraryInternal(entries, folders))
+
+        val safeParentId = validParentId(parentId, folders)
+        val rootName = root.name?.trim()?.takeIf(String::isNotEmpty) ?: "本地文件夹"
+        val rootFolder = folders.firstOrNull {
+            it.sourceUri == treeUri.toString()
+        } ?: ensureFolder(
+            folders = folders,
+            name = rootName,
+            parentId = safeParentId,
+            sourceUri = treeUri.toString()
+        )
+        val initialFolderCount = folders.size
+        val existingUris = entries.withIndex().associate { it.value.uri to it.index }.toMutableMap()
+        val visitedDirectories = mutableSetOf<String>()
+        var imported = 0
+        var reassigned = 0
+        var failedDirectories = 0
+
+        fun scan(directory: DocumentFile, libraryFolder: LibraryFolder, depth: Int) {
+            if (depth > MAX_DIRECTORY_DEPTH) {
+                failedDirectories++
+                return
+            }
+            if (!visitedDirectories.add(directory.uri.toString())) return
+            val children = runCatching { directory.listFiles().toList() }
+                .getOrElse {
+                    failedDirectories++
+                    emptyList()
+                }
+            children.forEach { child ->
+                when {
+                    child.isDirectory -> {
+                        val childName = child.name?.trim()?.takeIf(String::isNotEmpty)
+                            ?: "未命名文件夹"
+                        val childFolder = ensureFolder(
+                            folders = folders,
+                            name = childName,
+                            parentId = libraryFolder.id,
+                            sourceUri = child.uri.toString()
+                        )
+                        scan(child, childFolder, depth + 1)
+                    }
+                    child.isFile && isVideo(child) -> {
+                        val value = child.uri.toString()
+                        val entryIndex = existingUris[value]
+                        if (entryIndex == null) {
+                            entries += StoredEntry(value, libraryFolder.id)
+                            existingUris[value] = entries.lastIndex
+                            imported++
+                        } else if (entries[entryIndex].folderId != libraryFolder.id) {
+                            entries[entryIndex] =
+                                entries[entryIndex].copy(folderId = libraryFolder.id)
+                            reassigned++
+                        }
+                    }
+                }
+            }
+        }
+
+        scan(root, rootFolder, 0)
+        writeFolders(folders)
+        writeEntries(entries)
+        ImportResult(
+            library = loadLibraryInternal(entries, folders),
+            importedCount = imported,
+            reassignedCount = reassigned,
+            folderCount = folders.size - initialFolderCount + 1,
+            failedDirectoryCount = failedDirectories
+        )
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun saveProgress(
+        uri: String,
+        positionMs: Long,
+        durationMs: Long,
+        synchronous: Boolean = false
+    ) {
+        val progress = readLongMap(KEY_PROGRESS)
+        val safePosition = when {
+            durationMs <= 0 -> positionMs
+            positionMs >= durationMs - 8_000 -> 0
+            else -> positionMs.coerceAtLeast(0)
+        }
+        progress.put(uri, safePosition)
+        val editor = preferences.edit()
+            .putString(KEY_PROGRESS, progress.toString())
+            .putString(KEY_LAST_PLAYED, readLongMap(KEY_LAST_PLAYED).apply {
+                put(uri, System.currentTimeMillis())
+            }.toString())
+        if (synchronous) editor.commit() else editor.apply()
+    }
+
+    suspend fun remove(uri: String): LibraryData = withContext(Dispatchers.IO) {
+        removeManyInternal(setOf(uri))
+    }
+
+    suspend fun removeMany(uris: Collection<String>): LibraryData = withContext(Dispatchers.IO) {
+        removeManyInternal(uris.toSet())
+    }
+
+    suspend fun deleteSource(uri: String): Pair<LibraryData, Boolean> =
+        withContext(Dispatchers.IO) {
+            val sourceUri = Uri.parse(uri)
+            val deleted = runCatching {
+                DocumentFile.fromSingleUri(context, sourceUri)?.delete() == true
+            }.getOrDefault(false) || runCatching {
+                context.contentResolver.delete(sourceUri, null, null) > 0
+            }.getOrDefault(false)
+            val library = if (deleted) removeManyInternal(setOf(uri)) else loadLibraryInternal()
+            library to deleted
+        }
+
+    private fun removeManyInternal(uris: Set<String>): LibraryData {
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.filterNot { it.uri in uris }
+        writeEntries(entries)
+        clearVideoState(uris)
+        return loadLibraryInternal(entries, migrated.folders)
+    }
+
+    private fun clearVideoState(uris: Collection<String>) {
+        val progress = readLongMap(KEY_PROGRESS)
+        val recent = readLongMap(KEY_LAST_PLAYED)
+        uris.forEach {
+            progress.remove(it)
+            recent.remove(it)
+        }
+        preferences.edit()
+            .putString(KEY_PROGRESS, progress.toString())
+            .putString(KEY_LAST_PLAYED, recent.toString())
+            .apply()
+    }
+
+    private fun loadLibraryInternal(
+        suppliedEntries: List<StoredEntry>? = null,
+        suppliedFolders: List<LibraryFolder>? = null
+    ): LibraryData {
+        val migrated = if (suppliedEntries == null || suppliedFolders == null) {
+            readMigratedStorage()
+        } else {
+            MigratedStorage(suppliedEntries, suppliedFolders)
+        }
+        val folderNames = migrated.folders.associate { it.id to it.name }
+        val progress = readLongMap(KEY_PROGRESS)
+        val recent = readLongMap(KEY_LAST_PLAYED)
+        val videos = migrated.entries.mapNotNull { entry ->
+            resolveVideo(
+                uri = Uri.parse(entry.uri),
+                folderId = entry.folderId,
+                folder = folderNames[entry.folderId] ?: "首页",
+                customTitle = entry.customTitle,
+                subtitleUri = entry.subtitleUri,
+                storedPosition = progress.optLong(entry.uri, 0),
+                lastPlayed = recent.optLong(entry.uri, 0)
+            )
+        }
+        return LibraryData(videos, migrated.folders)
+    }
+
+    private fun readMigratedStorage(): MigratedStorage {
+        val entries = readEntries().toMutableList()
+        val folders = readFolders().toMutableList()
+        var changed = false
+        entries.indices.forEach { index ->
+            val entry = entries[index]
+            if (entry.folderId.isBlank()) {
+                val legacyName = entry.legacyFolder.ifBlank { "首页" }
+                val migratedId = if (legacyName == "首页") {
+                    HOME_FOLDER_ID
+                } else {
+                    val folder = folders.firstOrNull {
+                        it.name == legacyName && (it.parentId == null || it.parentId == HOME_FOLDER_ID)
+                    } ?: LibraryFolder(
+                        id = newFolderId(),
+                        name = legacyName,
+                        parentId = HOME_FOLDER_ID
+                    ).also(folders::add)
+                    folder.id
+                }
+                entries[index] = entry.copy(folderId = migratedId)
+                changed = true
+            }
+        }
+        if (changed) {
+            writeFolders(folders)
+            writeEntries(entries)
+        }
+        return MigratedStorage(entries, folders)
+    }
+
+    private fun validFolderId(id: String, folders: List<LibraryFolder>): String =
+        if (id == HOME_FOLDER_ID || folders.any { it.id == id }) id else HOME_FOLDER_ID
+
+    private fun validParentId(id: String, folders: List<LibraryFolder>): String =
+        if (id == HOME_FOLDER_ID || folders.any { it.id == id }) id else HOME_FOLDER_ID
+
+    private fun ensureFolder(
+        folders: MutableList<LibraryFolder>,
+        name: String,
+        parentId: String?,
+        sourceUri: String?
+    ): LibraryFolder {
+        return folders.firstOrNull {
+            (sourceUri != null && it.sourceUri == sourceUri) ||
+                (it.parentId == parentId && it.name.equals(name, ignoreCase = true))
+        } ?: LibraryFolder(
+            id = newFolderId(),
+            name = name,
+            parentId = parentId,
+            sourceUri = sourceUri
+        ).also(folders::add)
+    }
+
+    private fun isVideo(file: DocumentFile): Boolean {
+        if (file.type?.startsWith("video/") == true) return true
+        val extension = file.name?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        return extension in VIDEO_EXTENSIONS
+    }
+
+    private fun resolveVideo(
+        uri: Uri,
+        folderId: String,
+        folder: String,
+        customTitle: String?,
+        subtitleUri: String?,
+        storedPosition: Long,
+        lastPlayed: Long
+    ): VideoItem? {
+        var title = uri.lastPathSegment?.substringAfterLast('/') ?: "本地视频"
+        var size = 0L
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIndex >= 0) title = cursor.getString(nameIndex) ?: title
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
+                }
+            }
+        }
+
+        var duration = 0L
+        var width = 0
+        var height = 0
+        val retriever = MediaMetadataRetriever()
+        val metadataLoaded = runCatching {
+            retriever.setDataSource(context, uri)
+            duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0
+            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            if (rotation == 90 || rotation == 270) {
+                val originalWidth = width
+                width = height
+                height = originalWidth
+            }
+        }.isSuccess
+        runCatching { retriever.release() }
+
+        if (!metadataLoaded && title.isBlank()) return null
+        return VideoItem(
+            uri = uri.toString(),
+            title = customTitle?.takeIf(String::isNotBlank) ?: title,
+            durationMs = duration,
+            width = width,
+            height = height,
+            sizeBytes = size,
+            folderId = folderId,
+            folder = folder,
+            subtitleUri = subtitleUri,
+            positionMs = storedPosition,
+            lastPlayedAt = lastPlayed
+        )
+    }
+
+    private fun readEntries(): List<StoredEntry> {
+        val array = runCatching {
+            JSONArray(preferences.getString(KEY_LIBRARY, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        return buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val uri = item.optString("uri")
+                if (uri.isNotBlank()) {
+                    add(
+                        StoredEntry(
+                            uri = uri,
+                            folderId = item.optString("folderId"),
+                            legacyFolder = item.optString("folder", "首页"),
+                            customTitle = item.optString("customTitle").takeIf(String::isNotBlank),
+                            subtitleUri = item.optString("subtitleUri").takeIf(String::isNotBlank)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun writeEntries(entries: List<StoredEntry>) {
+        val array = JSONArray()
+        entries.forEach { entry ->
+            array.put(
+                JSONObject()
+                    .put("uri", entry.uri)
+                    .put("folderId", entry.folderId)
+                    .put("customTitle", entry.customTitle ?: "")
+                    .put("subtitleUri", entry.subtitleUri ?: "")
+            )
+        }
+        preferences.edit().putString(KEY_LIBRARY, array.toString()).apply()
+    }
+
+    private fun readFolders(): List<LibraryFolder> {
+        val array = runCatching {
+            JSONArray(preferences.getString(KEY_FOLDERS, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        return buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val id = item.optString("id")
+                val name = item.optString("name")
+                if (id.isNotBlank() && name.isNotBlank()) {
+                    add(
+                        LibraryFolder(
+                            id = id,
+                            name = name,
+                            parentId = item.optString("parentId").takeIf(String::isNotBlank),
+                            sourceUri = item.optString("sourceUri").takeIf(String::isNotBlank),
+                            createdAt = item.optLong("createdAt", 0)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun writeFolders(folders: List<LibraryFolder>) {
+        val array = JSONArray()
+        folders.forEach { folder ->
+            array.put(
+                JSONObject()
+                    .put("id", folder.id)
+                    .put("name", folder.name)
+                    .put("parentId", folder.parentId ?: "")
+                    .put("sourceUri", folder.sourceUri ?: "")
+                    .put("createdAt", folder.createdAt)
+            )
+        }
+        preferences.edit().putString(KEY_FOLDERS, array.toString()).apply()
+    }
+
+    private fun readLongMap(key: String): JSONObject = runCatching {
+        JSONObject(preferences.getString(key, "{}") ?: "{}")
+    }.getOrDefault(JSONObject())
+
+    private fun newFolderId(): String = UUID.randomUUID().toString()
+
+    private data class StoredEntry(
+        val uri: String,
+        val folderId: String,
+        val legacyFolder: String = "",
+        val customTitle: String? = null,
+        val subtitleUri: String? = null
+    )
+
+    private data class MigratedStorage(
+        val entries: List<StoredEntry>,
+        val folders: List<LibraryFolder>
+    )
+
+    companion object {
+        private const val KEY_LIBRARY = "library"
+        private const val KEY_FOLDERS = "folders_v2"
+        private const val KEY_PROGRESS = "progress"
+        private const val KEY_LAST_PLAYED = "last_played"
+        private const val MAX_DIRECTORY_DEPTH = 48
+        private val VIDEO_EXTENSIONS = setOf(
+            "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts",
+            "flv", "wmv", "rmvb", "3gp", "mpg", "mpeg", "vob", "ogv"
+        )
+    }
+}

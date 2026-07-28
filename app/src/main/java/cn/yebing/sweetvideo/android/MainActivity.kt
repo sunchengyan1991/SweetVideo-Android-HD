@@ -1,0 +1,276 @@
+package cn.yebing.sweetvideo.android
+
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.DocumentsContract
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cn.yebing.sweetvideo.android.ui.HomeScreen
+import cn.yebing.sweetvideo.android.ui.PlayerScreen
+import cn.yebing.sweetvideo.android.ui.theme.SweetVideoTheme
+
+@androidx.media3.common.util.UnstableApi
+class MainActivity : ComponentActivity() {
+    private val viewModel: SweetVideoViewModel by viewModels()
+    private var incomingVideoUri by mutableStateOf<Uri?>(null)
+    private var pendingSubtitleVideoUri by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        incomingVideoUri = extractVideoUri(intent)
+
+        setContent {
+            val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+            LaunchedEffect(incomingVideoUri, state.isLoading) {
+                val uri = incomingVideoUri ?: return@LaunchedEffect
+                if (state.videos.none { it.uri == uri.toString() }) {
+                    persistReadPermission(uri)
+                    viewModel.addVideos(listOf(uri))
+                } else if (!state.isLoading) {
+                    state.videos.firstOrNull { it.uri == uri.toString() }?.let(viewModel::play)
+                    incomingVideoUri = null
+                }
+            }
+
+            val pickVideos = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenMultipleDocuments()
+            ) { uris ->
+                uris.forEach(::persistReadPermission)
+                viewModel.addVideos(uris)
+            }
+            val pickVideoLibrary = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.PickMultipleVisualMedia(200)
+            ) { uris ->
+                uris.forEach(::persistReadPermission)
+                viewModel.addVideos(uris)
+            }
+            val pickDownloads = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                val uris = collectResultUris(result.data)
+                uris.forEach(::persistReadPermission)
+                viewModel.addVideos(uris)
+            }
+            val pickAudio = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenMultipleDocuments()
+            ) { uris ->
+                uris.forEach(::persistReadPermission)
+                viewModel.addVideos(uris)
+            }
+            val pickFolder = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocumentTree()
+            ) { uri ->
+                uri ?: return@rememberLauncherForActivityResult
+                persistReadPermission(uri)
+                viewModel.addFolder(uri)
+            }
+            val pickSubtitle = androidx.activity.compose.rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                val videoUri = pendingSubtitleVideoUri
+                pendingSubtitleVideoUri = null
+                if (uri != null && videoUri != null) {
+                    persistReadPermission(uri)
+                    viewModel.setSubtitle(videoUri, uri)
+                }
+            }
+
+            SweetVideoTheme(darkTheme = state.darkTheme) {
+                val current = state.currentVideo
+                if (current != null) {
+                    PlayerScreen(
+                        video = current,
+                        playlist = state.visibleVideos.ifEmpty { state.videos },
+                        keepScreenOn = state.keepScreenOn,
+                        gestureControl = state.gestureControl,
+                        onBack = viewModel::closePlayer,
+                        onSaveProgress = viewModel::saveProgress,
+                        onFlushProgress = viewModel::flushProgress
+                    )
+                } else {
+                    HomeScreen(
+                        state = state,
+                        onSearchChange = viewModel::updateSearch,
+                        onSelectFolder = viewModel::selectFolder,
+                        onSelectSection = viewModel::selectSection,
+                        onToggleDisplayMode = viewModel::toggleDisplayMode,
+                        onSort = viewModel::setSort,
+                        onFolderSort = viewModel::setFolderSort,
+                        onPlay = viewModel::play,
+                        onRemove = viewModel::removeVideo,
+                        onPickVideos = {
+                            pickVideos.launch(
+                                arrayOf(
+                                    "video/*",
+                                    "application/octet-stream"
+                                )
+                            )
+                        },
+                        onPickVideoLibrary = {
+                            pickVideoLibrary.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        },
+                        onPickDownloads = {
+                            pickDownloads.launch(createDownloadsPickerIntent())
+                        },
+                        onPickAudio = {
+                            pickAudio.launch(arrayOf("audio/*", "application/ogg"))
+                        },
+                        onPickFolder = { pickFolder.launch(null) },
+                        onCreateFolder = viewModel::createFolder,
+                        onRenameFolder = viewModel::renameFolder,
+                        onMoveFolder = viewModel::moveFolder,
+                        onDeleteFolder = viewModel::deleteFolder,
+                        onRenameVideo = viewModel::renameVideo,
+                        onMoveVideos = viewModel::moveVideos,
+                        onDeleteSourceVideo = viewModel::deleteSourceVideo,
+                        onStartMultiSelect = viewModel::startMultiSelect,
+                        onToggleVideoSelection = viewModel::toggleVideoSelection,
+                        onSelectAllVideos = viewModel::selectAllVisibleVideos,
+                        onClearMultiSelect = viewModel::clearMultiSelect,
+                        onRemoveSelectedVideos = viewModel::removeSelectedVideos,
+                        onPickSubtitle = { videoUri ->
+                            pendingSubtitleVideoUri = videoUri
+                            pickSubtitle.launch(
+                                arrayOf(
+                                    "application/x-subrip",
+                                    "text/vtt",
+                                    "text/plain",
+                                    "application/octet-stream"
+                                )
+                            )
+                        },
+                        onRemoveSubtitle = { videoUri -> viewModel.setSubtitle(videoUri, null) },
+                        onOpenExternalPlayer = ::openWithOtherPlayer,
+                        onOpenFileLocation = ::openFileLocation,
+                        onNoticeShown = viewModel::clearNotice,
+                        onThemeChange = viewModel::setDarkTheme,
+                        onKeepScreenOnChange = viewModel::setKeepScreenOn,
+                        onGestureControlChange = viewModel::setGestureControl
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        incomingVideoUri = extractVideoUri(intent)
+    }
+
+    private fun extractVideoUri(intent: Intent?): Uri? {
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        return intent.data
+    }
+
+    private fun collectResultUris(intent: Intent?): List<Uri> = buildList {
+        intent?.data?.let(::add)
+        val clipData = intent?.clipData
+        if (clipData != null) {
+            for (index in 0 until clipData.itemCount) {
+                add(clipData.getItemAt(index).uri)
+            }
+        }
+    }.distinct()
+
+    private fun createDownloadsPickerIntent(): Intent {
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("video/*", "application/octet-stream")
+            )
+            putExtra(
+                DocumentsContract.EXTRA_INITIAL_URI,
+                Uri.parse(
+                    "content://com.android.externalstorage.documents/document/" +
+                        "primary%3ADownload"
+                )
+            )
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        }
+    }
+
+    private fun openWithOtherPlayer(uriValue: String) {
+        val uri = Uri.parse(uriValue)
+        val mimeType = contentResolver.getType(uri) ?: "video/*"
+        val target = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(target, "使用其他播放器").apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                putExtra(
+                    Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    arrayOf(ComponentName(this@MainActivity, MainActivity::class.java))
+                )
+            }
+        }
+        runCatching { startActivity(chooser) }
+    }
+
+    private fun openFileLocation(uriValue: String) {
+        val uri = Uri.parse(uriValue)
+        val parentUri = runCatching {
+            val authority = requireNotNull(uri.authority)
+            val documentId = DocumentsContract.getDocumentId(uri)
+            val parentId = documentId.substringBeforeLast('/', documentId)
+            DocumentsContract.buildDocumentUri(authority, parentId)
+        }.getOrNull()
+        val folderIntent = parentUri?.let {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(it, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        val opened = folderIntent != null && runCatching {
+            startActivity(folderIntent)
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "video/*"
+                putExtra(DocumentsContract.EXTRA_INITIAL_URI, parentUri ?: uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { startActivity(fallback) }
+        }
+    }
+
+    private fun persistReadPermission(uri: Uri) {
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }.recoverCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+    }
+}

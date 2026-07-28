@@ -1,0 +1,506 @@
+package cn.yebing.sweetvideo.android
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import cn.yebing.sweetvideo.android.data.VideoRepository
+import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
+import cn.yebing.sweetvideo.android.model.LibraryFolder
+import cn.yebing.sweetvideo.android.model.VideoItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class DisplayMode { GRID, LIST }
+enum class SortMode { ADDED, NAME, DURATION, RECENT }
+enum class FolderSortMode { ADDED, NAME, COUNT }
+enum class HomeSection { LIBRARY, RECENT, SETTINGS, ABOUT }
+
+data class FolderTreeEntry(
+    val folder: LibraryFolder,
+    val depth: Int
+)
+
+data class SweetVideoUiState(
+    val videos: List<VideoItem> = emptyList(),
+    val folders: List<LibraryFolder> = emptyList(),
+    val isLoading: Boolean = true,
+    val search: String = "",
+    val selectedFolderId: String = HOME_FOLDER_ID,
+    val section: HomeSection = HomeSection.LIBRARY,
+    val displayMode: DisplayMode = DisplayMode.GRID,
+    val sortMode: SortMode = SortMode.ADDED,
+    val ascending: Boolean = true,
+    val folderSortMode: FolderSortMode = FolderSortMode.ADDED,
+    val folderAscending: Boolean = true,
+    val darkTheme: Boolean? = null,
+    val keepScreenOn: Boolean = true,
+    val gestureControl: Boolean = true,
+    val currentVideo: VideoItem? = null,
+    val multiSelectMode: Boolean = false,
+    val selectedVideoUris: Set<String> = emptySet(),
+    val notice: String? = null
+) {
+    val selectedFolderName: String
+        get() = if (selectedFolderId == HOME_FOLDER_ID) {
+            "首页"
+        } else {
+            folders.firstOrNull { it.id == selectedFolderId }?.name ?: "首页"
+        }
+
+    val folderTabs: List<LibraryFolder>
+        get() = listOf(LibraryFolder(HOME_FOLDER_ID, "首页")) +
+            sortFolders(folders.filter { it.parentId == null || it.parentId == HOME_FOLDER_ID })
+
+    val folderTree: List<FolderTreeEntry>
+        get() {
+            val result = mutableListOf<FolderTreeEntry>()
+            val roots = sortFolders(
+                folders.filter { it.parentId == null || it.parentId == HOME_FOLDER_ID }
+            )
+            val visited = mutableSetOf<String>()
+            fun addBranch(folder: LibraryFolder, depth: Int) {
+                if (!visited.add(folder.id)) return
+                result += FolderTreeEntry(folder, depth)
+                sortFolders(folders.filter { it.parentId == folder.id })
+                    .forEach { addBranch(it, depth + 1) }
+            }
+            roots.forEach { addBranch(it, 0) }
+            folders.filterNot { it.id in visited }
+                .sortedBy { it.name }
+                .forEach { addBranch(it, 0) }
+            return result
+        }
+
+    val visibleVideos: List<VideoItem>
+        get() {
+            var result = videos.asSequence()
+            if (section == HomeSection.RECENT) {
+                result = result.filter { it.lastPlayedAt > 0 }
+            } else if (selectedFolderId != HOME_FOLDER_ID) {
+                val acceptedFolders = descendantIds(selectedFolderId)
+                result = result.filter { it.folderId in acceptedFolders }
+            }
+            if (search.isNotBlank()) {
+                result = result.filter { it.title.contains(search, ignoreCase = true) }
+            }
+            val comparator = when (sortMode) {
+                SortMode.ADDED -> compareBy<VideoItem> { videos.indexOf(it) }
+                SortMode.NAME -> compareBy { it.title.lowercase() }
+                SortMode.DURATION -> compareBy { it.durationMs }
+                SortMode.RECENT -> compareBy { it.lastPlayedAt }
+            }
+            val sorted = result.sortedWith(comparator).toList()
+            return if (ascending) sorted else sorted.reversed()
+        }
+
+    fun videoCount(folderId: String): Int {
+        if (folderId == HOME_FOLDER_ID) return videos.size
+        val accepted = descendantIds(folderId)
+        return videos.count { it.folderId in accepted }
+    }
+
+    fun isFolderDescendant(folderId: String, possibleParentId: String): Boolean =
+        possibleParentId in descendantIds(folderId)
+
+    private fun sortFolders(values: List<LibraryFolder>): List<LibraryFolder> {
+        val sorted = when (folderSortMode) {
+            FolderSortMode.ADDED -> values.sortedBy { it.createdAt }
+            FolderSortMode.NAME -> values.sortedBy { it.name.lowercase() }
+            FolderSortMode.COUNT -> values.sortedBy { videoCount(it.id) }
+        }
+        return if (folderAscending) sorted else sorted.reversed()
+    }
+
+    private fun descendantIds(parentId: String): Set<String> {
+        val result = mutableSetOf(parentId)
+        var changed: Boolean
+        do {
+            changed = false
+            folders.forEach { folder ->
+                if (folder.parentId in result && result.add(folder.id)) changed = true
+            }
+        } while (changed)
+        return result
+    }
+}
+
+class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
+    private val repository = VideoRepository(application)
+    private val settings =
+        application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
+    private val _uiState = MutableStateFlow(
+        SweetVideoUiState(
+            displayMode = if (settings.getBoolean("list_mode", false)) {
+                DisplayMode.LIST
+            } else {
+                DisplayMode.GRID
+            },
+            darkTheme = if (settings.contains("dark_theme")) {
+                settings.getBoolean("dark_theme", false)
+            } else {
+                null
+            },
+            keepScreenOn = settings.getBoolean("keep_screen_on", true),
+            gestureControl = settings.getBoolean("gesture_control", true),
+            folderSortMode = runCatching {
+                FolderSortMode.valueOf(
+                    settings.getString("folder_sort_mode", FolderSortMode.ADDED.name)
+                        ?: FolderSortMode.ADDED.name
+                )
+            }.getOrDefault(FolderSortMode.ADDED),
+            folderAscending = settings.getBoolean("folder_sort_ascending", true)
+        )
+    )
+    val uiState: StateFlow<SweetVideoUiState> = _uiState.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    fun refresh() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true) }
+            val library = repository.loadLibrary()
+            _uiState.update {
+                it.copy(videos = library.videos, folders = library.folders, isLoading = false)
+            }
+        }
+    }
+
+    fun addVideos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val target = _uiState.value.selectedFolderId
+            _uiState.update { it.copy(isLoading = true) }
+            val result = repository.addVideos(uris, target)
+            val message = when {
+                result.importedCount > 0 && result.reassignedCount > 0 ->
+                    "已导入 ${result.importedCount} 个视频，移动 ${result.reassignedCount} 个到当前文件夹"
+                result.importedCount > 0 -> "已导入 ${result.importedCount} 个视频"
+                result.reassignedCount > 0 ->
+                    "已将 ${result.reassignedCount} 个视频移动到当前文件夹"
+                else -> "所选视频已在播放列表中"
+            }
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos,
+                    folders = result.library.folders,
+                    isLoading = false,
+                    section = HomeSection.LIBRARY,
+                    notice = message
+                )
+            }
+        }
+    }
+
+    fun addFolder(uri: Uri) {
+        viewModelScope.launch {
+            val parentId = _uiState.value.selectedFolderId
+            _uiState.update { it.copy(isLoading = true) }
+            val result = repository.addFolder(uri, parentId)
+            val found = result.importedCount + result.reassignedCount
+            val message = buildString {
+                if (found > 0) {
+                    append("已导入整文件夹，共发现 $found 个视频")
+                } else {
+                    append("文件夹已添加，但没有发现支持的视频")
+                }
+                if (result.failedDirectoryCount > 0) {
+                    append("；${result.failedDirectoryCount} 个子目录无法读取")
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos,
+                    folders = result.library.folders,
+                    isLoading = false,
+                    section = HomeSection.LIBRARY,
+                    notice = message
+                )
+            }
+        }
+    }
+
+    fun createFolder(name: String, parentId: String?) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            _uiState.update { it.copy(notice = "请输入文件夹名称") }
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.createFolder(cleanName, parentId)
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos,
+                    folders = result.library.folders,
+                    selectedFolderId = result.folder.id,
+                    section = HomeSection.LIBRARY,
+                    notice = if (result.created) {
+                        "文件夹“${result.folder.name}”已创建"
+                    } else {
+                        "同名文件夹已存在，已为你打开"
+                    }
+                )
+            }
+        }
+    }
+
+    fun renameFolder(folderId: String, name: String) {
+        viewModelScope.launch {
+            val (library, success) = repository.renameFolder(folderId, name)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = if (success) "文件夹已重命名" else "重命名失败：同级目录可能存在同名文件夹"
+                )
+            }
+        }
+    }
+
+    fun moveFolder(folderId: String, parentId: String?) {
+        viewModelScope.launch {
+            val (library, success) = repository.moveFolder(folderId, parentId)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = if (success) "文件夹已移动" else "无法移动到该位置"
+                )
+            }
+        }
+    }
+
+    fun deleteFolder(folderId: String) {
+        viewModelScope.launch {
+            val library = repository.deleteFolder(folderId)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    selectedFolderId = if (it.selectedFolderId == folderId ||
+                        library.folders.none { folder -> folder.id == it.selectedFolderId }
+                    ) HOME_FOLDER_ID else it.selectedFolderId,
+                    multiSelectMode = false,
+                    selectedVideoUris = emptySet(),
+                    notice = "文件夹已删除，设备中的源文件未删除"
+                )
+            }
+        }
+    }
+
+    fun renameVideo(uri: String, title: String) {
+        viewModelScope.launch {
+            val (library, success) = repository.renameVideo(uri, title)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = if (success) "视频已重命名" else "重命名失败"
+                )
+            }
+        }
+    }
+
+    fun moveVideos(uris: Collection<String>, folderId: String) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val library = repository.moveVideos(uris, folderId)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    multiSelectMode = false,
+                    selectedVideoUris = emptySet(),
+                    notice = "已移动 ${uris.size} 个视频"
+                )
+            }
+        }
+    }
+
+    fun setSubtitle(videoUri: String, subtitleUri: Uri?) {
+        viewModelScope.launch {
+            val library = repository.setSubtitle(videoUri, subtitleUri?.toString())
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = if (subtitleUri == null) "外挂字幕已移除" else "外挂字幕已绑定"
+                )
+            }
+        }
+    }
+
+    fun removeVideo(uri: String) {
+        viewModelScope.launch {
+            val library = repository.remove(uri)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = "已从播放列表移除，设备源文件未删除"
+                )
+            }
+        }
+    }
+
+    fun removeSelectedVideos() {
+        val selected = _uiState.value.selectedVideoUris
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            val library = repository.removeMany(selected)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    multiSelectMode = false,
+                    selectedVideoUris = emptySet(),
+                    notice = "已从播放列表移除 ${selected.size} 个视频"
+                )
+            }
+        }
+    }
+
+    fun deleteSourceVideo(uri: String) {
+        viewModelScope.launch {
+            val (library, success) = repository.deleteSource(uri)
+            _uiState.update {
+                it.copy(
+                    videos = library.videos,
+                    folders = library.folders,
+                    notice = if (success) "设备源文件已删除" else "系统未授予删除权限，请在文件管理器中删除"
+                )
+            }
+        }
+    }
+
+    fun startMultiSelect(uri: String) = _uiState.update {
+        it.copy(multiSelectMode = true, selectedVideoUris = setOf(uri))
+    }
+
+    fun toggleVideoSelection(uri: String) = _uiState.update {
+        val selected = it.selectedVideoUris.toMutableSet()
+        if (!selected.add(uri)) selected.remove(uri)
+        it.copy(selectedVideoUris = selected)
+    }
+
+    fun selectAllVisibleVideos() = _uiState.update {
+        it.copy(
+            multiSelectMode = true,
+            selectedVideoUris = it.visibleVideos.mapTo(mutableSetOf()) { video -> video.uri }
+        )
+    }
+
+    fun clearMultiSelect() = _uiState.update {
+        it.copy(multiSelectMode = false, selectedVideoUris = emptySet())
+    }
+
+    fun updateSearch(value: String) = _uiState.update { it.copy(search = value) }
+
+    fun selectFolder(folderId: String) = _uiState.update {
+        it.copy(
+            selectedFolderId = folderId,
+            section = HomeSection.LIBRARY,
+            multiSelectMode = false,
+            selectedVideoUris = emptySet()
+        )
+    }
+
+    fun selectSection(section: HomeSection) = _uiState.update {
+        it.copy(
+            section = section,
+            currentVideo = null,
+            multiSelectMode = false,
+            selectedVideoUris = emptySet()
+        )
+    }
+
+    fun clearNotice() = _uiState.update { it.copy(notice = null) }
+
+    fun toggleDisplayMode() {
+        _uiState.update {
+            val mode = if (it.displayMode == DisplayMode.GRID) DisplayMode.LIST else DisplayMode.GRID
+            settings.edit().putBoolean("list_mode", mode == DisplayMode.LIST).apply()
+            it.copy(displayMode = mode)
+        }
+    }
+
+    fun setSort(mode: SortMode) {
+        _uiState.update {
+            if (it.sortMode == mode) it.copy(ascending = !it.ascending)
+            else it.copy(sortMode = mode, ascending = mode != SortMode.RECENT)
+        }
+    }
+
+    fun setFolderSort(mode: FolderSortMode) {
+        _uiState.update {
+            val ascending = if (it.folderSortMode == mode) !it.folderAscending else true
+            settings.edit()
+                .putString("folder_sort_mode", mode.name)
+                .putBoolean("folder_sort_ascending", ascending)
+                .apply()
+            it.copy(folderSortMode = mode, folderAscending = ascending)
+        }
+    }
+
+    fun setDarkTheme(dark: Boolean?) {
+        if (dark == null) settings.edit().remove("dark_theme").apply()
+        else settings.edit().putBoolean("dark_theme", dark).apply()
+        _uiState.update { it.copy(darkTheme = dark) }
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        settings.edit().putBoolean("keep_screen_on", enabled).apply()
+        _uiState.update { it.copy(keepScreenOn = enabled) }
+    }
+
+    fun setGestureControl(enabled: Boolean) {
+        settings.edit().putBoolean("gesture_control", enabled).apply()
+        _uiState.update { it.copy(gestureControl = enabled) }
+    }
+
+    fun play(video: VideoItem) = _uiState.update { it.copy(currentVideo = video) }
+
+    fun closePlayer() {
+        _uiState.update { it.copy(currentVideo = null) }
+    }
+
+    fun saveProgress(uri: String, positionMs: Long, durationMs: Long) {
+        updateProgress(uri, positionMs, durationMs, synchronous = false)
+    }
+
+    fun flushProgress(uri: String, positionMs: Long, durationMs: Long) {
+        updateProgress(uri, positionMs, durationMs, synchronous = true)
+    }
+
+    private fun updateProgress(
+        uri: String,
+        positionMs: Long,
+        durationMs: Long,
+        synchronous: Boolean
+    ) {
+        repository.saveProgress(uri, positionMs, durationMs, synchronous)
+        val safePosition = when {
+            durationMs <= 0 -> positionMs
+            positionMs >= durationMs - 8_000 -> 0
+            else -> positionMs.coerceAtLeast(0)
+        }
+        val playedAt = System.currentTimeMillis()
+        _uiState.update { state ->
+            state.copy(
+                videos = state.videos.map { video ->
+                    if (video.uri == uri) {
+                        video.copy(positionMs = safePosition, lastPlayedAt = playedAt)
+                    } else {
+                        video
+                    }
+                }
+            )
+        }
+    }
+}
