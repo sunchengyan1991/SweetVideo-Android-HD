@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 enum class DisplayMode { GRID, LIST }
 enum class SortMode { ADDED, NAME, DURATION, RECENT }
 enum class FolderSortMode { ADDED, NAME, COUNT }
-enum class HomeSection { LIBRARY, RECENT, SETTINGS, ABOUT }
+enum class HomeSection { LIBRARY, RECENT, SETTINGS, CACHE_FILES, ABOUT }
 
 data class FolderTreeEntry(
     val folder: LibraryFolder,
@@ -537,6 +537,38 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             offlineCacheManager.removeCached(uri)
             _uiState.update { it.copy(notice = "本地缓存已删除，仍可联网播放") }
+        }
+    }
+
+    fun removeOfflineCaches(uris: Collection<String>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            uris.distinct().forEach { offlineCacheManager.removeCached(it) }
+            _uiState.update {
+                it.copy(notice = "已删除 ${uris.distinct().size} 个本地缓存，播放列表未受影响")
+            }
+        }
+    }
+
+    fun moveOfflineCaches(uris: Collection<String>, destinationTreeUri: Uri) {
+        if (uris.isEmpty()) return
+        val titles = _uiState.value.videos
+            .filter { it.uri in uris }
+            .associate { it.uri to it.title }
+        viewModelScope.launch {
+            val result = offlineCacheManager.moveCachedFiles(
+                videoUris = uris,
+                destinationTreeUri = destinationTreeUri,
+                titles = titles
+            )
+            val message = when {
+                result.movedCount > 0 && result.failedCount == 0 ->
+                    "已移动 ${result.movedCount} 个缓存文件，离线播放路径已更新"
+                result.movedCount > 0 ->
+                    "已移动 ${result.movedCount} 个，${result.failedCount} 个移动失败"
+                else -> "缓存文件移动失败，请检查目标目录写入权限"
+            }
+            _uiState.update { it.copy(notice = message) }
         }
     }
 

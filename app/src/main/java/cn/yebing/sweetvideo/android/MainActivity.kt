@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             var baiduPickerOpen by remember { mutableStateOf(false) }
+            var pendingCacheMoveUris by remember { mutableStateOf<Set<String>>(emptySet()) }
 
             LaunchedEffect(incomingVideoUri, state.isLoading) {
                 val uri = incomingVideoUri ?: return@LaunchedEffect
@@ -91,6 +92,17 @@ class MainActivity : ComponentActivity() {
                     viewModel.setSubtitle(videoUri, uri)
                 }
             }
+            val pickCacheMoveDestination =
+                androidx.activity.compose.rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocumentTree()
+                ) { uri ->
+                    val targets = pendingCacheMoveUris
+                    pendingCacheMoveUris = emptySet()
+                    if (uri != null && targets.isNotEmpty()) {
+                        persistReadPermission(uri)
+                        viewModel.moveOfflineCaches(targets, uri)
+                    }
+                }
 
             SweetVideoTheme(darkTheme = state.darkTheme) {
                 val current = state.currentVideo
@@ -154,6 +166,11 @@ class MainActivity : ComponentActivity() {
                         onCacheVideo = viewModel::cacheVideo,
                         onCancelOfflineCache = viewModel::cancelOfflineCache,
                         onRemoveOfflineCache = viewModel::removeOfflineCache,
+                        onMoveOfflineCaches = { uris ->
+                            pendingCacheMoveUris = uris.toSet()
+                            pickCacheMoveDestination.launch(null)
+                        },
+                        onRemoveOfflineCaches = viewModel::removeOfflineCaches,
                         onPickSubtitle = { videoUri ->
                             pendingSubtitleVideoUri = videoUri
                             pickSubtitle.launch(
