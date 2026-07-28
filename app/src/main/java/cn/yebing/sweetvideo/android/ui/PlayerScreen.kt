@@ -103,6 +103,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.yebing.sweetvideo.android.model.VideoItem
@@ -127,8 +131,21 @@ fun PlayerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var activeVideo by remember(video.uri) { mutableStateOf(video) }
     val player = remember {
-        ExoPlayer.Builder(context).build().apply {
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setTsExtractorTimestampSearchBytes(8 * 1024 * 1024)
+        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .apply {
             repeatMode = Player.REPEAT_MODE_OFF
+            setSeekParameters(SeekParameters.CLOSEST_SYNC)
         }
     }
     var controlsVisible by remember { mutableStateOf(true) }
@@ -150,18 +167,26 @@ fun PlayerScreen(
     fun safePosition(): Long =
         player.currentPosition.takeIf { it >= 0 } ?: currentPosition.coerceAtLeast(0)
 
-    fun safeDuration(): Long =
-        player.duration.takeIf { it > 0 } ?: duration.coerceAtLeast(1)
+    fun safeDuration(): Long = maxOf(
+        player.duration.takeIf { it > 1_000 } ?: 0,
+        activeVideo.durationMs,
+        duration,
+        1
+    )
 
     fun persistCurrentProgress(synchronous: Boolean = false) {
         val callback = if (synchronous) latestFlushProgress else latestSaveProgress
         callback(activeVideo.uri, safePosition(), safeDuration())
     }
 
-    fun seekBy(deltaMs: Long) {
-        val target = (safePosition() + deltaMs).coerceIn(0, safeDuration())
+    fun seekToPosition(positionMs: Long) {
+        val target = positionMs.coerceIn(0, safeDuration())
         currentPosition = target
         player.seekTo(target)
+    }
+
+    fun seekBy(deltaMs: Long) {
+        seekToPosition(safePosition() + deltaMs)
     }
 
     fun mediaItemFor(item: VideoItem): MediaItem {
@@ -175,6 +200,7 @@ fun PlayerScreen(
         }
         return MediaItem.Builder()
             .setUri(item.uri)
+            .setMimeType(videoMimeType(item))
             .setSubtitleConfigurations(listOfNotNull(subtitle))
             .build()
     }
@@ -212,6 +238,7 @@ fun PlayerScreen(
             .build()
         val mediaItem = MediaItem.Builder()
             .setUri(activeVideo.uri)
+            .setMimeType(videoMimeType(activeVideo))
             .setSubtitleConfigurations(listOf(subtitle))
             .build()
         val resumeAt = player.currentPosition
@@ -228,7 +255,11 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                duration = player.duration.takeIf { it > 0 } ?: activeVideo.durationMs.coerceAtLeast(1)
+                duration = maxOf(
+                    player.duration.takeIf { it > 1_000 } ?: 0,
+                    activeVideo.durationMs,
+                    1
+                )
                 if (playbackState == Player.STATE_ENDED) {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index >= 0 && index < playlist.lastIndex) {
@@ -270,7 +301,11 @@ fun PlayerScreen(
     LaunchedEffect(player, activeVideo.uri) {
         while (true) {
             player.currentPosition.takeIf { it >= 0 }?.let { currentPosition = it }
-            duration = player.duration.takeIf { it > 0 } ?: activeVideo.durationMs.coerceAtLeast(1)
+            duration = maxOf(
+                player.duration.takeIf { it > 1_000 } ?: 0,
+                activeVideo.durationMs,
+                1
+            )
             delay(350)
         }
     }
@@ -466,7 +501,7 @@ fun PlayerScreen(
                     hasPrevious = playlist.indexOfFirst { it.uri == activeVideo.uri } > 0,
                     hasNext = playlist.indexOfFirst { it.uri == activeVideo.uri } in
                         0 until playlist.lastIndex,
-                    onSeek = { player.seekTo(it) },
+                    onSeek = ::seekToPosition,
                     onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
                     onPrevious = {
                         val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
@@ -863,6 +898,17 @@ private fun resizeModeLabel(mode: Int): String = when (mode) {
 
 private fun Float.clean(): String =
     if (this == toInt().toFloat()) toInt().toString() else toString()
+
+private fun videoMimeType(video: VideoItem): String? =
+    if (video.title.substringAfterLast('.', "").equals("ts", ignoreCase = true) ||
+        Uri.parse(video.uri).lastPathSegment
+            ?.substringAfterLast('.', "")
+            ?.equals("ts", ignoreCase = true) == true
+    ) {
+        MimeTypes.VIDEO_MP2T
+    } else {
+        null
+    }
 
 private fun subtitleMimeType(uri: Uri): String = when (
     uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()

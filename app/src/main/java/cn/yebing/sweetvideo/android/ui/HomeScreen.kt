@@ -53,7 +53,6 @@ import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -99,6 +98,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -193,7 +193,10 @@ fun HomeScreen(
             }
         }
 
-        Row(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxSize()
+                .blur(if (videoForActions != null) 14.dp else 0.dp)
+        ) {
             if (tablet) {
                 SweetSideBar(
                     state = state,
@@ -620,30 +623,72 @@ private fun VideoActionSheet(
     onRemoveSubtitle: () -> Unit,
     onOpenLocation: () -> Unit
 ) {
-    GlassDialog(onDismissRequest = onDismiss, compact = true) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            SheetAction(Icons.Rounded.Edit, "重命名", null, onRename)
-            SheetAction(Icons.AutoMirrored.Rounded.DriveFileMove, "移动到文件夹", null, onMove)
-            SheetAction(Icons.Rounded.Delete, "删除", "可选择只移除记录或删除源文件", onRemove)
-            SheetAction(Icons.Rounded.SelectAll, "多选", null, onMultiSelect)
-            SheetAction(
-                Icons.AutoMirrored.Rounded.OpenInNew,
-                "使用其他播放器",
-                "调用设备中已安装的播放器",
-                onExternalPlayer
-            )
-            SheetAction(Icons.Rounded.Info, "详情", null, onDetails)
-            SheetAction(
-                Icons.Rounded.Subtitles,
-                if (video.subtitleUri == null) "导入字幕" else "更换字幕",
-                null,
-                onSubtitle
-            )
-            if (video.subtitleUri != null) {
-                SheetAction(Icons.Rounded.Close, "移除字幕", null, onRemoveSubtitle)
+    PreviewMenuDialog(
+        onDismissRequest = onDismiss,
+        preview = { VideoActionPreview(video) }
+    ) {
+        SheetAction(Icons.Rounded.Edit, "重命名", null, onRename)
+        SheetAction(Icons.AutoMirrored.Rounded.DriveFileMove, "移动到文件夹", null, onMove)
+        SheetAction(Icons.Rounded.Delete, "删除", null, onRemove)
+        SheetAction(Icons.Rounded.SelectAll, "多选", null, onMultiSelect)
+        SheetAction(
+            Icons.AutoMirrored.Rounded.OpenInNew,
+            "使用其他播放器",
+            null,
+            onExternalPlayer
+        )
+        SheetAction(Icons.Rounded.Info, "详情", null, onDetails)
+        SheetAction(
+            Icons.Rounded.Subtitles,
+            if (video.subtitleUri == null) "导入字幕" else "更换字幕",
+            null,
+            onSubtitle
+        )
+        if (video.subtitleUri != null) {
+            SheetAction(Icons.Rounded.Close, "移除字幕", null, onRemoveSubtitle)
+        }
+        SheetAction(Icons.Rounded.FolderOpen, "打开文件所在位置", null, onOpenLocation)
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun VideoActionPreview(video: VideoItem) {
+    Column {
+        VideoThumbnail(
+            video.uri,
+            Modifier.fillMaxWidth().height(180.dp)
+        )
+        Text(
+            video.title,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, top = 12.dp)
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(14.dp)
+        ) {
+            video.resolutionTag?.let { tag ->
+                ResolutionTag(tag)
+                Spacer(Modifier.width(10.dp))
             }
-            SheetAction(Icons.Rounded.FolderOpen, "打开文件所在位置", null, onOpenLocation)
-            Spacer(Modifier.height(20.dp))
+            Text(
+                videoExtension(video),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 14.sp
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                video.durationText,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 14.sp
+            )
+            Spacer(Modifier.width(10.dp))
+            VideoProgressRing(video.progress)
         }
     }
 }
@@ -671,11 +716,17 @@ private fun SheetAction(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth()
             .combinedClickable(onClick = onClick)
-            .padding(horizontal = 24.dp, vertical = 13.dp)
+            .padding(horizontal = 20.dp, vertical = 10.dp)
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(26.dp))
-        Column(Modifier.padding(start = 18.dp).weight(1f)) {
-            Text(title, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(25.dp))
+        Column(Modifier.padding(start = 16.dp).weight(1f)) {
+            Text(
+                title,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             if (subtitle != null) {
                 Text(
                     subtitle,
@@ -1273,9 +1324,9 @@ private fun FolderTabs(
     onFolderLongPress: (LibraryFolder) -> Unit
 ) {
     LazyRow(
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
     ) {
         items(state.folderTabs, key = { it.id }) { folder ->
             val selected = state.selectedFolderId == folder.id
@@ -1363,10 +1414,10 @@ private fun SweetToolbar(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxWidth()
             .padding(
-                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 12.dp,
-                start = 18.dp,
-                end = 18.dp,
-                bottom = 12.dp
+                top = 8.dp,
+                start = 14.dp,
+                end = 14.dp,
+                bottom = 8.dp
             )
     ) {
         if (showMenu) {
@@ -1497,10 +1548,10 @@ private fun LibraryContent(
             onNewFolder = onNewFolder
         )
         state.displayMode == DisplayMode.GRID -> LazyVerticalGrid(
-            columns = GridCells.Adaptive(235.dp),
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 28.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            columns = GridCells.Adaptive(360.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxSize()
         ) {
             items(state.visibleVideos, key = { it.uri }) { video ->
@@ -1515,8 +1566,8 @@ private fun LibraryContent(
             }
         }
         else -> LazyColumn(
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxSize()
         ) {
             items(state.visibleVideos, key = { it.uri }) { video ->
@@ -1617,99 +1668,14 @@ private fun VideoCard(
     selected: Boolean,
     onToggleSelection: (String) -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        shadowElevation = 3.dp,
-        modifier = Modifier.fillMaxWidth().combinedClickable(
-            onClick = {
-                if (multiSelectMode) onToggleSelection(video.uri) else onPlay(video)
-            },
-            onLongClick = {
-                if (multiSelectMode) onToggleSelection(video.uri) else onLongPress(video)
-            }
-        )
-    ) {
-        Column {
-            Box {
-                VideoThumbnail(
-                    video.uri,
-                    Modifier.fillMaxWidth().height(142.dp)
-                )
-                if (video.progress > 0f) {
-                    Box(
-                        Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomStart)
-                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f))
-                    ) {
-                        Box(
-                            Modifier.fillMaxWidth(video.progress).fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary)
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = {
-                        if (multiSelectMode) onToggleSelection(video.uri) else onLongPress(video)
-                    },
-                    modifier = Modifier.align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .background(Color.Black.copy(alpha = 0.32f), CircleShape)
-                ) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "更多", tint = Color.White)
-                }
-                if (selected) {
-                    Icon(
-                        Icons.Rounded.CheckCircle,
-                        contentDescription = "已选择",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.align(Alignment.TopStart)
-                            .padding(10.dp)
-                            .background(MaterialTheme.colorScheme.surface, CircleShape)
-                    )
-                }
-            }
-            Text(
-                video.title,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp)
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(12.dp)
-            ) {
-                video.resolutionTag?.let { tag ->
-                    Surface(color = SweetTag, shape = RoundedCornerShape(6.dp)) {
-                        Text(
-                            tag,
-                            color = Color(0xFF392400),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(
-                    video.durationText,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 13.sp
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    video.sizeText,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp
-                )
-            }
-        }
-    }
+    DenseVideoItem(
+        video = video,
+        onPlay = onPlay,
+        onLongPress = onLongPress,
+        multiSelectMode = multiSelectMode,
+        selected = selected,
+        onToggleSelection = onToggleSelection
+    )
 }
 
 @Composable
@@ -1721,14 +1687,33 @@ private fun VideoListRow(
     selected: Boolean,
     onToggleSelection: (String) -> Unit
 ) {
+    DenseVideoItem(
+        video = video,
+        onPlay = onPlay,
+        onLongPress = onLongPress,
+        multiSelectMode = multiSelectMode,
+        selected = selected,
+        onToggleSelection = onToggleSelection
+    )
+}
+
+@Composable
+private fun DenseVideoItem(
+    video: VideoItem,
+    onPlay: (VideoItem) -> Unit,
+    onLongPress: (VideoItem) -> Unit,
+    multiSelectMode: Boolean,
+    selected: Boolean,
+    onToggleSelection: (String) -> Unit
+) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (selected) {
             MaterialTheme.colorScheme.primaryContainer
         } else {
-            MaterialTheme.colorScheme.surface
+            Color.Transparent
         },
-        shadowElevation = 2.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier.fillMaxWidth()
             .combinedClickable(
                 onClick = {
@@ -1740,62 +1725,105 @@ private fun VideoListRow(
             )
     ) {
         BoxWithConstraints {
-            val compact = maxWidth < 520.dp
             val availableWidth = maxWidth
+            val compact = availableWidth < 520.dp
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(if (compact) 8.dp else 10.dp)
+                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)
             ) {
-                VideoThumbnail(
-                    video.uri,
-                    Modifier.size(
-                        width = if (compact) availableWidth * 0.43f else 170.dp,
-                        height = if (compact) 92.dp else 96.dp
+                Box {
+                    VideoThumbnail(
+                        video.uri,
+                        Modifier.size(
+                            width = availableWidth * if (compact) 0.32f else 0.44f,
+                            height = if (compact) 92.dp else 104.dp
+                        )
                     )
-                )
-                Column(
-                    Modifier.weight(1f)
-                        .padding(horizontal = if (compact) 10.dp else 14.dp)
-                ) {
-                    Text(
-                        video.title,
-                        fontSize = if (compact) 15.sp else 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        listOfNotNull(video.resolutionTag, video.durationText, video.sizeText)
-                            .joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = if (compact) 2 else 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = if (compact) 6.dp else 10.dp)
-                    )
-                    if (video.progress > 0f) {
-                        Text(
-                            "已观看 ${(video.progress * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            modifier = Modifier.padding(top = 5.dp)
+                    if (selected) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = "已选择",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.align(Alignment.TopStart)
+                                .padding(6.dp)
+                                .background(MaterialTheme.colorScheme.surface, CircleShape)
                         )
                     }
                 }
-                IconButton(
-                    onClick = {
-                        if (multiSelectMode) onToggleSelection(video.uri) else onLongPress(video)
-                    }
+                Column(
+                    Modifier.weight(1f)
+                        .padding(start = 14.dp, end = 8.dp)
                 ) {
-                    Icon(
-                        if (selected) Icons.Rounded.CheckCircle else Icons.Filled.MoreVert,
-                        contentDescription = "更多"
+                    Text(
+                        video.title,
+                        fontSize = if (compact) 16.sp else 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = if (compact) 1 else 2,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    video.resolutionTag?.let { tag ->
+                        ResolutionTag(tag, Modifier.padding(top = 7.dp))
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 7.dp)
+                    ) {
+                        Text(
+                            videoExtension(video),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            video.durationText,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        VideoProgressRing(video.progress)
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ResolutionTag(tag: String, modifier: Modifier = Modifier) {
+    Surface(
+        color = SweetTag,
+        shape = RoundedCornerShape(7.dp),
+        modifier = modifier
+    ) {
+        Text(
+            tag,
+            color = Color(0xFF392400),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun VideoProgressRing(progress: Float) {
+    CircularProgressIndicator(
+        progress = { progress.coerceIn(0f, 1f) },
+        modifier = Modifier.size(27.dp),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.68f),
+        strokeWidth = 5.dp
+    )
+}
+
+private fun videoExtension(video: VideoItem): String {
+    val fromTitle = video.title.substringAfterLast('.', "").lowercase(Locale.getDefault())
+    val fromUri = Uri.parse(video.uri).lastPathSegment
+        ?.substringAfterLast('.', "")
+        ?.lowercase(Locale.getDefault())
+        .orEmpty()
+    return (fromTitle.ifBlank { fromUri }).ifBlank { "视频" }
 }
 
 @Composable
@@ -1849,11 +1877,10 @@ private fun SettingsContent(
     gestureControl: Boolean,
     onGestureControlChange: (Boolean) -> Unit
 ) {
-    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     LazyColumn(
         contentPadding = PaddingValues(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier.fillMaxSize().padding(top = top)
+        modifier = Modifier.fillMaxSize()
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2008,10 +2035,9 @@ private fun SettingsToggle(
 
 @Composable
 private fun AboutContent(showBack: Boolean, onBack: () -> Unit) {
-    val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxSize().padding(top = top + 24.dp, start = 24.dp, end = 24.dp)
+        modifier = Modifier.fillMaxSize().padding(top = 24.dp, start = 24.dp, end = 24.dp)
     ) {
         if (showBack) {
             IconButton(onClick = onBack, modifier = Modifier.align(Alignment.Start)) {
@@ -2029,7 +2055,7 @@ private fun AboutContent(showBack: Boolean, onBack: () -> Unit) {
             modifier = Modifier.padding(top = 20.dp)
         )
         Text(
-            "Android 手机 / 平板适配版 · 1.4.0",
+            "Android 手机 / 平板适配版 · 1.5.0",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 6.dp)
         )
