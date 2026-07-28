@@ -113,15 +113,23 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import androidx.media3.extractor.ts.TsExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import cn.yebing.sweetvideo.android.data.PlaybackCache
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.model.formatDuration
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -135,7 +143,9 @@ fun PlayerScreen(
     gestureControl: Boolean,
     onBack: () -> Unit,
     onSaveProgress: (uri: String, positionMs: Long, durationMs: Long) -> Unit,
-    onFlushProgress: (uri: String, positionMs: Long, durationMs: Long) -> Unit
+    onFlushProgress: (uri: String, positionMs: Long, durationMs: Long) -> Unit,
+    onPlayVideo: (VideoItem) -> Unit,
+    onRetryCloudPlayback: (VideoItem, Long) -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as Activity
@@ -146,14 +156,39 @@ fun PlayerScreen(
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
+            .setTsExtractorMode(TsExtractor.MODE_MULTI_PMT)
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
-            .setTsExtractorTimestampSearchBytes(8 * 1024 * 1024)
-        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+            .setTsExtractorTimestampSearchBytes(32 * 1024 * 1024)
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("pan.baidu.com")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(60_000)
+        val cacheDataSourceFactory = CacheDataSource.Factory()
+            .setCache(PlaybackCache.get(context))
+            .setUpstreamDataSourceFactory(httpDataSourceFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val dataSourceFactory = DefaultDataSource.Factory(context, cacheDataSourceFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            dataSourceFactory,
+            extractorsFactory
+        )
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                60_000,
+                300_000,
+                8_000,
+                20_000
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(120_000, true)
+            .build()
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
             .apply {
             repeatMode = Player.REPEAT_MODE_OFF
@@ -175,6 +210,7 @@ fun PlayerScreen(
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var gestureKind by remember { mutableStateOf<GestureKind?>(null) }
     var gestureValue by remember { mutableFloatStateOf(0f) }
+    var cloudRefreshAttempts by remember(video.playbackUri) { mutableIntStateOf(0) }
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -184,16 +220,17 @@ fun PlayerScreen(
     fun safePosition(): Long =
         player.currentPosition.takeIf { it >= 0 } ?: currentPosition.coerceAtLeast(0)
 
-    fun safeDuration(): Long = maxOf(
+    fun knownDuration(): Long = maxOf(
         player.duration.takeIf { it > 1_000 } ?: 0,
-        activeVideo.durationMs,
-        duration,
-        1
+        activeVideo.durationMs.takeIf { it > 1_000 } ?: 0,
+        duration.takeIf { it > 1_000 } ?: 0
     )
+
+    fun safeDuration(): Long = knownDuration().coerceAtLeast(1)
 
     fun persistCurrentProgress(synchronous: Boolean = false) {
         val callback = if (synchronous) latestFlushProgress else latestSaveProgress
-        callback(activeVideo.uri, safePosition(), safeDuration())
+        callback(activeVideo.uri, safePosition(), knownDuration())
     }
 
     fun seekToPosition(positionMs: Long) {
@@ -216,19 +253,20 @@ fun PlayerScreen(
                 .build()
         }
         return MediaItem.Builder()
-            .setUri(item.uri)
+            .setUri(item.playbackUri ?: item.uri)
             .setMimeType(videoMimeType(item))
+            .apply {
+                if (item.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                    setCustomCacheKey(item.uri)
+                }
+            }
             .setSubtitleConfigurations(listOfNotNull(subtitle))
             .build()
     }
 
-    fun setVideo(item: VideoItem, autoPlay: Boolean = true) {
+    fun selectVideo(item: VideoItem) {
         persistCurrentProgress()
-        activeVideo = item
-        currentPosition = item.positionMs
-        player.setMediaItem(mediaItemFor(item), item.positionMs)
-        player.prepare()
-        player.playWhenReady = autoPlay
+        onPlayVideo(item)
     }
 
     val subtitlePicker = rememberLauncherForActivityResult(
@@ -254,7 +292,7 @@ fun PlayerScreen(
             .setSelectionFlags(androidx.media3.common.C.SELECTION_FLAG_DEFAULT)
             .build()
         val mediaItem = MediaItem.Builder()
-            .setUri(activeVideo.uri)
+            .setUri(activeVideo.playbackUri ?: activeVideo.uri)
             .setMimeType(videoMimeType(activeVideo))
             .setSubtitleConfigurations(listOf(subtitle))
             .build()
@@ -280,8 +318,19 @@ fun PlayerScreen(
                 if (playbackState == Player.STATE_ENDED) {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index >= 0 && index < playlist.lastIndex) {
-                        setVideo(playlist[index + 1])
+                        selectVideo(playlist[index + 1])
                     }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (
+                    activeVideo.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                    cloudRefreshAttempts < 1
+                ) {
+                    cloudRefreshAttempts++
+                    persistCurrentProgress()
+                    onRetryCloudPlayback(activeVideo, safePosition())
                 }
             }
         }
@@ -311,6 +360,21 @@ fun PlayerScreen(
                     )
                 }
             }
+        }
+    }
+
+    LaunchedEffect(video.playbackUri) {
+        if (
+            video.uri == activeVideo.uri &&
+            video.playbackUri != null &&
+            video.playbackUri != activeVideo.playbackUri
+        ) {
+            val resumeAt = video.positionMs.coerceAtLeast(safePosition())
+            activeVideo = video.copy(positionMs = resumeAt)
+            currentPosition = resumeAt
+            player.setMediaItem(mediaItemFor(activeVideo), resumeAt)
+            player.prepare()
+            player.playWhenReady = true
         }
     }
 
@@ -397,12 +461,18 @@ fun PlayerScreen(
                     }
                 )
             }
-            .pointerInput(controlsLocked, gestureControl) {
+            .pointerInput(controlsLocked, gestureControl, controlsVisible) {
                 if (controlsLocked || !gestureControl) return@pointerInput
                 var startValue = 0f
                 var side = GestureKind.BRIGHTNESS
+                var gestureAllowed = true
                 detectVerticalDragGestures(
                     onDragStart = { point ->
+                        gestureAllowed = !controlsVisible || point.y < size.height * 0.66f
+                        if (!gestureAllowed) {
+                            gestureKind = null
+                            return@detectVerticalDragGestures
+                        }
                         side = if (point.x < size.width / 2f) {
                             GestureKind.BRIGHTNESS
                         } else {
@@ -418,6 +488,7 @@ fun PlayerScreen(
                         gestureValue = startValue
                     },
                     onVerticalDrag = { change, dragAmount ->
+                        if (!gestureAllowed) return@detectVerticalDragGestures
                         change.consume()
                         val delta = -dragAmount / size.height * 1.8f
                         val next = (gestureValue + delta).coerceIn(0f, 1f)
@@ -435,8 +506,14 @@ fun PlayerScreen(
                             )
                         }
                     },
-                    onDragEnd = { gestureKind = null },
-                    onDragCancel = { gestureKind = null }
+                    onDragEnd = {
+                        gestureAllowed = true
+                        gestureKind = null
+                    },
+                    onDragCancel = {
+                        gestureAllowed = true
+                        gestureKind = null
+                    }
                 )
             }
         )
@@ -603,11 +680,11 @@ fun PlayerScreen(
                 onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
                 onPrevious = {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
-                    if (index > 0) setVideo(playlist[index - 1])
+                    if (index > 0) selectVideo(playlist[index - 1])
                 },
                 onNext = {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
-                    if (index in 0 until playlist.lastIndex) setVideo(playlist[index + 1])
+                    if (index in 0 until playlist.lastIndex) selectVideo(playlist[index + 1])
                 },
                 onRewind = { seekBy(-10_000) },
                 onForward = { seekBy(10_000) },
@@ -787,7 +864,9 @@ private fun PlayerBottomControls(
                 dragging = false
             },
             valueRange = 0f..duration.coerceAtLeast(1).toFloat(),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+            modifier = Modifier.fillMaxWidth()
+                .heightIn(min = 54.dp)
+                .padding(horizontal = 18.dp)
         )
         Row(
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1025,6 +1104,9 @@ private fun Float.clean(): String =
 
 private fun videoMimeType(video: VideoItem): String? =
     if (video.title.substringAfterLast('.', "").equals("ts", ignoreCase = true) ||
+        video.remotePath
+            ?.substringAfterLast('.', "")
+            ?.equals("ts", ignoreCase = true) == true ||
         Uri.parse(video.uri).lastPathSegment
             ?.substringAfterLast('.', "")
             ?.equals("ts", ignoreCase = true) == true

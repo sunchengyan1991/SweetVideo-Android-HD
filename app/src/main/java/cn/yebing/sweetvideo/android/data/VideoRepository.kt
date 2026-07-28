@@ -6,9 +6,11 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -74,6 +76,53 @@ class VideoRepository(private val context: Context) {
                 reassigned++
             }
         }
+        writeEntries(entries)
+        ImportResult(
+            library = loadLibraryInternal(entries, migrated.folders),
+            importedCount = imported,
+            reassignedCount = reassigned
+        )
+    }
+
+    suspend fun addBaiduVideos(
+        files: List<BaiduCloudFile>,
+        folderId: String = HOME_FOLDER_ID
+    ): ImportResult = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        val targetId = validFolderId(folderId, migrated.folders)
+        var imported = 0
+        var reassigned = 0
+
+        files.filter { !it.isDirectory && it.isVideo }
+            .distinctBy(BaiduCloudFile::fsId)
+            .forEach { file ->
+                val value = file.stableUri
+                val stored = StoredEntry(
+                    uri = value,
+                    folderId = targetId,
+                    sourceType = VideoSourceType.BAIDU_NETDISK.name,
+                    remoteFileId = file.fsId,
+                    remotePath = file.path,
+                    sourceTitle = file.name,
+                    sourceDurationMs = file.durationMs,
+                    sourceWidth = file.width,
+                    sourceHeight = file.height,
+                    sourceSizeBytes = file.sizeBytes,
+                    thumbnailUrl = file.thumbnailUrl
+                )
+                val index = entries.indexOfFirst { it.uri == value }
+                if (index < 0) {
+                    entries += stored
+                    imported++
+                } else {
+                    if (entries[index].folderId != targetId) reassigned++
+                    entries[index] = stored.copy(
+                        customTitle = entries[index].customTitle,
+                        subtitleUri = entries[index].subtitleUri
+                    )
+                }
+            }
         writeEntries(entries)
         ImportResult(
             library = loadLibraryInternal(entries, migrated.folders),
@@ -309,14 +358,17 @@ class VideoRepository(private val context: Context) {
         synchronous: Boolean = false
     ) {
         val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
         val safePosition = when {
             durationMs <= 0 -> positionMs
             positionMs >= durationMs - 8_000 -> 0
             else -> positionMs.coerceAtLeast(0)
         }
         progress.put(uri, safePosition)
+        if (durationMs > 1_000) durations.put(uri, durationMs)
         val editor = preferences.edit()
             .putString(KEY_PROGRESS, progress.toString())
+            .putString(KEY_DURATIONS, durations.toString())
             .putString(KEY_LAST_PLAYED, readLongMap(KEY_LAST_PLAYED).apply {
                 put(uri, System.currentTimeMillis())
             }.toString())
@@ -353,13 +405,16 @@ class VideoRepository(private val context: Context) {
 
     private fun clearVideoState(uris: Collection<String>) {
         val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         uris.forEach {
             progress.remove(it)
+            durations.remove(it)
             recent.remove(it)
         }
         preferences.edit()
             .putString(KEY_PROGRESS, progress.toString())
+            .putString(KEY_DURATIONS, durations.toString())
             .putString(KEY_LAST_PLAYED, recent.toString())
             .apply()
     }
@@ -375,17 +430,40 @@ class VideoRepository(private val context: Context) {
         }
         val folderNames = migrated.folders.associate { it.id to it.name }
         val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         val videos = migrated.entries.mapNotNull { entry ->
-            resolveVideo(
-                uri = Uri.parse(entry.uri),
-                folderId = entry.folderId,
-                folder = folderNames[entry.folderId] ?: "首页",
-                customTitle = entry.customTitle,
-                subtitleUri = entry.subtitleUri,
-                storedPosition = progress.optLong(entry.uri, 0),
-                lastPlayed = recent.optLong(entry.uri, 0)
-            )
+            if (entry.isBaidu) {
+                entry.toCloudVideo(
+                    folder = folderNames[entry.folderId] ?: "首页",
+                    storedPosition = progress.optLong(entry.uri, 0),
+                    lastPlayed = recent.optLong(entry.uri, 0)
+                ).let { video ->
+                    video.copy(
+                        durationMs = maxOf(
+                            video.durationMs,
+                            durations.optLong(entry.uri, 0)
+                        )
+                    )
+                }
+            } else {
+                resolveVideo(
+                    uri = Uri.parse(entry.uri),
+                    folderId = entry.folderId,
+                    folder = folderNames[entry.folderId] ?: "首页",
+                    customTitle = entry.customTitle,
+                    subtitleUri = entry.subtitleUri,
+                    storedPosition = progress.optLong(entry.uri, 0),
+                    lastPlayed = recent.optLong(entry.uri, 0)
+                )?.let { video ->
+                    video.copy(
+                        durationMs = maxOf(
+                            video.durationMs,
+                            durations.optLong(entry.uri, 0)
+                        )
+                    )
+                }
+            }
         }
         writeSnapshot(videos)
         return LibraryData(videos, migrated.folders)
@@ -394,8 +472,23 @@ class VideoRepository(private val context: Context) {
     private fun buildFastPreview(migrated: MigratedStorage): LibraryData {
         val folderNames = migrated.folders.associate { it.id to it.name }
         val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         val videos = migrated.entries.map { entry ->
+            if (entry.isBaidu) {
+                return@map entry.toCloudVideo(
+                    folder = folderNames[entry.folderId] ?: "首页",
+                    storedPosition = progress.optLong(entry.uri, 0),
+                    lastPlayed = recent.optLong(entry.uri, 0)
+                ).let { video ->
+                    video.copy(
+                        durationMs = maxOf(
+                            video.durationMs,
+                            durations.optLong(entry.uri, 0)
+                        )
+                    )
+                }
+            }
             val uri = Uri.parse(entry.uri)
             val fallbackTitle = Uri.decode(
                 uri.lastPathSegment?.substringAfterLast('/') ?: "本地视频"
@@ -406,6 +499,7 @@ class VideoRepository(private val context: Context) {
                 folderId = entry.folderId,
                 folder = folderNames[entry.folderId] ?: "首页",
                 subtitleUri = entry.subtitleUri,
+                durationMs = durations.optLong(entry.uri, 0),
                 positionMs = progress.optLong(entry.uri, 0),
                 lastPlayedAt = recent.optLong(entry.uri, 0)
             )
@@ -430,6 +524,7 @@ class VideoRepository(private val context: Context) {
 
         val folderNames = migrated.folders.associate { it.id to it.name }
         val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         val videos = buildList {
             migrated.entries.forEach { entry ->
@@ -440,7 +535,10 @@ class VideoRepository(private val context: Context) {
                         uri = entry.uri,
                         title = entry.customTitle?.takeIf(String::isNotBlank)
                             ?: cached.optString("title", "本地视频"),
-                        durationMs = cached.optLong("durationMs", 0),
+                        durationMs = maxOf(
+                            cached.optLong("durationMs", 0),
+                            durations.optLong(entry.uri, 0)
+                        ),
                         width = cached.optInt("width", 0),
                         height = cached.optInt("height", 0),
                         sizeBytes = cached.optLong("sizeBytes", 0),
@@ -448,7 +546,18 @@ class VideoRepository(private val context: Context) {
                         folder = folderNames[entry.folderId] ?: "首页",
                         subtitleUri = entry.subtitleUri,
                         positionMs = progress.optLong(entry.uri, 0),
-                        lastPlayedAt = recent.optLong(entry.uri, 0)
+                        lastPlayedAt = recent.optLong(entry.uri, 0),
+                        sourceType = runCatching {
+                            VideoSourceType.valueOf(
+                                cached.optString(
+                                    "sourceType",
+                                    entry.sourceType.ifBlank { VideoSourceType.LOCAL.name }
+                                )
+                            )
+                        }.getOrDefault(VideoSourceType.LOCAL),
+                        remoteFileId = entry.remoteFileId,
+                        remotePath = entry.remotePath,
+                        thumbnailUrl = entry.thumbnailUrl
                     )
                 )
             }
@@ -468,6 +577,7 @@ class VideoRepository(private val context: Context) {
                     .put("height", video.height)
                     .put("sizeBytes", video.sizeBytes)
                     .put("folderId", video.folderId)
+                    .put("sourceType", video.sourceType.name)
             )
         }
         preferences.edit().putString(KEY_SNAPSHOT, array.toString()).apply()
@@ -614,7 +724,20 @@ class VideoRepository(private val context: Context) {
                             folderId = item.optString("folderId"),
                             legacyFolder = item.optString("folder", "首页"),
                             customTitle = item.optString("customTitle").takeIf(String::isNotBlank),
-                            subtitleUri = item.optString("subtitleUri").takeIf(String::isNotBlank)
+                            subtitleUri = item.optString("subtitleUri").takeIf(String::isNotBlank),
+                            sourceType = item.optString(
+                                "sourceType",
+                                VideoSourceType.LOCAL.name
+                            ),
+                            remoteFileId = item.optLong("remoteFileId", 0)
+                                .takeIf { it > 0 },
+                            remotePath = item.optString("remotePath").takeIf(String::isNotBlank),
+                            sourceTitle = item.optString("sourceTitle").takeIf(String::isNotBlank),
+                            sourceDurationMs = item.optLong("sourceDurationMs", 0),
+                            sourceWidth = item.optInt("sourceWidth", 0),
+                            sourceHeight = item.optInt("sourceHeight", 0),
+                            sourceSizeBytes = item.optLong("sourceSizeBytes", 0),
+                            thumbnailUrl = item.optString("thumbnailUrl").takeIf(String::isNotBlank)
                         )
                     )
                 }
@@ -631,6 +754,15 @@ class VideoRepository(private val context: Context) {
                     .put("folderId", entry.folderId)
                     .put("customTitle", entry.customTitle ?: "")
                     .put("subtitleUri", entry.subtitleUri ?: "")
+                    .put("sourceType", entry.sourceType)
+                    .put("remoteFileId", entry.remoteFileId ?: 0)
+                    .put("remotePath", entry.remotePath ?: "")
+                    .put("sourceTitle", entry.sourceTitle ?: "")
+                    .put("sourceDurationMs", entry.sourceDurationMs)
+                    .put("sourceWidth", entry.sourceWidth)
+                    .put("sourceHeight", entry.sourceHeight)
+                    .put("sourceSizeBytes", entry.sourceSizeBytes)
+                    .put("thumbnailUrl", entry.thumbnailUrl ?: "")
             )
         }
         preferences.edit().putString(KEY_LIBRARY, array.toString()).apply()
@@ -686,8 +818,46 @@ class VideoRepository(private val context: Context) {
         val folderId: String,
         val legacyFolder: String = "",
         val customTitle: String? = null,
-        val subtitleUri: String? = null
-    )
+        val subtitleUri: String? = null,
+        val sourceType: String = VideoSourceType.LOCAL.name,
+        val remoteFileId: Long? = null,
+        val remotePath: String? = null,
+        val sourceTitle: String? = null,
+        val sourceDurationMs: Long = 0,
+        val sourceWidth: Int = 0,
+        val sourceHeight: Int = 0,
+        val sourceSizeBytes: Long = 0,
+        val thumbnailUrl: String? = null
+    ) {
+        val isBaidu: Boolean
+            get() = sourceType == VideoSourceType.BAIDU_NETDISK.name ||
+                uri.startsWith("baidupan://")
+
+        fun toCloudVideo(
+            folder: String,
+            storedPosition: Long,
+            lastPlayed: Long
+        ): VideoItem = VideoItem(
+            uri = uri,
+            title = customTitle?.takeIf(String::isNotBlank)
+                ?: sourceTitle?.takeIf(String::isNotBlank)
+                ?: remotePath?.substringAfterLast('/')
+                ?: "百度网盘视频",
+            durationMs = sourceDurationMs,
+            width = sourceWidth,
+            height = sourceHeight,
+            sizeBytes = sourceSizeBytes,
+            folderId = folderId,
+            folder = folder,
+            subtitleUri = subtitleUri,
+            positionMs = storedPosition,
+            lastPlayedAt = lastPlayed,
+            sourceType = VideoSourceType.BAIDU_NETDISK,
+            remoteFileId = remoteFileId,
+            remotePath = remotePath,
+            thumbnailUrl = thumbnailUrl
+        )
+    }
 
     private data class MigratedStorage(
         val entries: List<StoredEntry>,
@@ -698,6 +868,7 @@ class VideoRepository(private val context: Context) {
         private const val KEY_LIBRARY = "library"
         private const val KEY_FOLDERS = "folders_v2"
         private const val KEY_PROGRESS = "progress"
+        private const val KEY_DURATIONS = "known_durations"
         private const val KEY_LAST_PLAYED = "last_played"
         private const val KEY_SNAPSHOT = "video_snapshot_v1"
         private const val MAX_DIRECTORY_DEPTH = 48

@@ -5,14 +5,21 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduSessionStore
+import cn.yebing.sweetvideo.android.data.OfflineCacheManager
+import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
 import cn.yebing.sweetvideo.android.data.VideoRepository
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 enum class DisplayMode { GRID, LIST }
@@ -44,6 +51,7 @@ data class SweetVideoUiState(
     val currentVideo: VideoItem? = null,
     val multiSelectMode: Boolean = false,
     val selectedVideoUris: Set<String> = emptySet(),
+    val offlineCacheStatuses: Map<String, OfflineCacheStatus> = emptyMap(),
     val notice: String? = null
 ) {
     val selectedFolderName: String
@@ -138,6 +146,8 @@ data class SweetVideoUiState(
 
 class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = VideoRepository(application)
+    private val baiduClient = BaiduNetdiskClient(BaiduSessionStore(application))
+    private val offlineCacheManager = OfflineCacheManager(application)
     private val settings =
         application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
     private val _uiState = MutableStateFlow(
@@ -167,6 +177,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     val uiState: StateFlow<SweetVideoUiState> = _uiState.asStateFlow()
 
     init {
+        offlineCacheManager.startMonitoring(viewModelScope)
+        viewModelScope.launch {
+            offlineCacheManager.statuses.collectLatest { statuses ->
+                _uiState.update { it.copy(offlineCacheStatuses = statuses) }
+            }
+        }
         refresh()
     }
 
@@ -209,6 +225,33 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 result.reassignedCount > 0 ->
                     "已将 ${result.reassignedCount} 个视频移动到当前文件夹"
                 else -> "所选视频已在播放列表中"
+            }
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos,
+                    folders = result.library.folders,
+                    isLoading = false,
+                    section = HomeSection.LIBRARY,
+                    notice = message
+                )
+            }
+        }
+    }
+
+    fun addBaiduVideos(files: List<BaiduCloudFile>) {
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            val target = _uiState.value.selectedFolderId
+            _uiState.update { it.copy(isLoading = true) }
+            val result = repository.addBaiduVideos(files, target)
+            val message = when {
+                result.importedCount > 0 && result.reassignedCount > 0 ->
+                    "已从百度网盘添加 ${result.importedCount} 个视频，移动 ${result.reassignedCount} 个到当前文件夹"
+                result.importedCount > 0 ->
+                    "已从百度网盘添加 ${result.importedCount} 个视频"
+                result.reassignedCount > 0 ->
+                    "已将 ${result.reassignedCount} 个网盘视频移动到当前文件夹"
+                else -> "所选网盘视频已在播放列表中"
             }
             _uiState.update {
                 it.copy(
@@ -362,6 +405,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun removeVideo(uri: String) {
         viewModelScope.launch {
+            offlineCacheManager.removeCached(uri)
             val library = repository.remove(uri)
             _uiState.update {
                 it.copy(
@@ -377,6 +421,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         val selected = _uiState.value.selectedVideoUris
         if (selected.isEmpty()) return
         viewModelScope.launch {
+            selected.forEach { offlineCacheManager.removeCached(it) }
             val library = repository.removeMany(selected)
             _uiState.update {
                 it.copy(
@@ -422,6 +467,77 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun clearMultiSelect() = _uiState.update {
         it.copy(multiSelectMode = false, selectedVideoUris = emptySet())
+    }
+
+    fun cacheVideo(uri: String) {
+        cacheVideos(listOf(uri), clearSelection = false)
+    }
+
+    fun cacheSelectedVideos() {
+        val selected = _uiState.value.selectedVideoUris
+        if (selected.isEmpty()) return
+        cacheVideos(selected, clearSelection = true)
+    }
+
+    private fun cacheVideos(uris: Collection<String>, clearSelection: Boolean) {
+        val videos = _uiState.value.videos.filter {
+            it.uri in uris && it.sourceType == VideoSourceType.BAIDU_NETDISK
+        }
+        if (videos.isEmpty()) {
+            _uiState.update { it.copy(notice = "所选项目中没有百度网盘视频") }
+            return
+        }
+        viewModelScope.launch {
+            if (clearSelection) {
+                _uiState.update {
+                    it.copy(multiSelectMode = false, selectedVideoUris = emptySet())
+                }
+            }
+            var queued = 0
+            var skipped = 0
+            var failed = 0
+            videos.forEach { video ->
+                val fileId = video.remoteFileId
+                if (fileId == null) {
+                    failed++
+                    return@forEach
+                }
+                runCatching {
+                    val url = baiduClient.resolvePlaybackUrl(fileId)
+                    offlineCacheManager.enqueue(video, url)
+                }.onSuccess { added ->
+                    if (added) queued++ else skipped++
+                }.onFailure {
+                    failed++
+                }
+            }
+            val message = buildString {
+                if (queued > 0) append("已加入 $queued 个离线缓存任务")
+                if (skipped > 0) {
+                    if (isNotEmpty()) append("；")
+                    append("$skipped 个已缓存或正在缓存")
+                }
+                if (failed > 0) {
+                    if (isNotEmpty()) append("；")
+                    append("$failed 个添加失败，请检查网盘授权")
+                }
+            }.ifBlank { "没有新增缓存任务" }
+            _uiState.update { it.copy(notice = message) }
+        }
+    }
+
+    fun cancelOfflineCache(uri: String) {
+        viewModelScope.launch {
+            offlineCacheManager.cancel(uri)
+            _uiState.update { it.copy(notice = "已取消离线缓存") }
+        }
+    }
+
+    fun removeOfflineCache(uri: String) {
+        viewModelScope.launch {
+            offlineCacheManager.removeCached(uri)
+            _uiState.update { it.copy(notice = "本地缓存已删除，仍可联网播放") }
+        }
     }
 
     fun updateSearch(value: String) = _uiState.update { it.copy(search = value) }
@@ -504,7 +620,51 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun play(video: VideoItem) = _uiState.update { it.copy(currentVideo = video) }
+    fun play(video: VideoItem) {
+        if (video.sourceType != VideoSourceType.BAIDU_NETDISK) {
+            _uiState.update { it.copy(currentVideo = video) }
+            return
+        }
+        offlineCacheManager.cachedPlaybackUri(video.uri)?.let { localUri ->
+            _uiState.update {
+                it.copy(
+                    currentVideo = video.copy(playbackUri = localUri),
+                    notice = null
+                )
+            }
+            return
+        }
+        val fileId = video.remoteFileId
+        if (fileId == null) {
+            _uiState.update { it.copy(notice = "这个网盘视频缺少文件标识，请重新添加") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, notice = "正在连接百度网盘…") }
+            runCatching { baiduClient.resolvePlaybackUrl(fileId) }
+                .onSuccess { playbackUri ->
+                    _uiState.update {
+                        it.copy(
+                            currentVideo = video.copy(playbackUri = playbackUri),
+                            isLoading = false,
+                            notice = null
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            notice = error.message ?: "百度网盘视频暂时无法播放"
+                        )
+                    }
+                }
+        }
+    }
+
+    fun retryCloudPlayback(video: VideoItem, positionMs: Long) {
+        play(video.copy(positionMs = positionMs, playbackUri = null))
+    }
 
     fun closePlayer() {
         _uiState.update { it.copy(currentVideo = null) }
@@ -535,7 +695,14 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             state.copy(
                 videos = state.videos.map { video ->
                     if (video.uri == uri) {
-                        video.copy(positionMs = safePosition, lastPlayedAt = playedAt)
+                        video.copy(
+                            positionMs = safePosition,
+                            durationMs = maxOf(
+                                video.durationMs,
+                                durationMs.takeIf { it > 1_000 } ?: 0
+                            ),
+                            lastPlayedAt = playedAt
+                        )
                     } else {
                         video
                     }
