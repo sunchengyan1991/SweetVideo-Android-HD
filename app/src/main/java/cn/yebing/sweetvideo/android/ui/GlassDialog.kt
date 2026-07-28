@@ -4,6 +4,14 @@ package cn.yebing.sweetvideo.android.ui
 
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
@@ -25,7 +33,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -34,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import cn.yebing.sweetvideo.android.R
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun GlassDialog(
@@ -90,54 +107,85 @@ fun GlassDialog(
 fun PreviewMenuDialog(
     onDismissRequest: () -> Unit,
     preview: @Composable () -> Unit,
-    content: @Composable ColumnScope.() -> Unit
+    content: @Composable ColumnScope.((() -> Unit) -> Unit) -> Unit
 ) {
+    var visible by remember { mutableStateOf(false) }
+    var dismissing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val dismissThen: (() -> Unit) -> Unit = { after ->
+        if (!dismissing) {
+            dismissing = true
+            visible = false
+            scope.launch {
+                delay(150)
+                onDismissRequest()
+                after()
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        visible = true
+    }
     Dialog(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = { dismissThen {} },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        ConfigureGlassWindow(dimAmount = 0.32f, blurRadius = 64)
+        ConfigureGlassWindow(dimAmount = 0.32f, blurRadius = 64, windowAnimation = false)
         BoxWithConstraints(
             contentAlignment = Alignment.Center,
             modifier = Modifier.fillMaxSize()
-                .combinedClickable(onClick = onDismissRequest)
+                .combinedClickable(onClick = { dismissThen {} })
                 .padding(18.dp)
         ) {
             val landscape = maxWidth > maxHeight
             val availableHeight = maxHeight
-            if (landscape) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    modifier = Modifier.fillMaxWidth(0.88f).widthIn(max = 820.dp)
-                ) {
-                    GlassSurface(Modifier.weight(1f)) { preview() }
-                    Spacer(Modifier.width(12.dp))
-                    GlassSurface(
-                        Modifier.widthIn(min = 260.dp, max = 320.dp)
-                            .heightIn(max = availableHeight * 0.9f)
+            AnimatedVisibility(
+                visible = visible,
+                enter = fadeIn(tween(170)) +
+                    scaleIn(
+                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
+                        initialScale = 0.94f
+                    ) +
+                    slideInVertically(tween(220)) { it / 18 },
+                exit = fadeOut(tween(150)) +
+                    scaleOut(tween(150), targetScale = 0.985f)
+            ) {
+                if (landscape) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth(0.88f).widthIn(max = 820.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.verticalScroll(rememberScrollState()),
-                            content = content
-                        )
+                        GlassSurface(Modifier.weight(1f)) { preview() }
+                        Spacer(Modifier.width(12.dp))
+                        GlassSurface(
+                            Modifier.widthIn(min = 260.dp, max = 320.dp)
+                                .heightIn(max = availableHeight * 0.9f)
+                        ) {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState())
+                            ) {
+                                content(dismissThen)
+                            }
+                        }
                     }
-                }
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxWidth(0.92f)
-                        .widthIn(max = 440.dp)
-                        .heightIn(max = maxHeight * 0.94f)
-                ) {
-                    GlassSurface(Modifier.fillMaxWidth()) { preview() }
-                    Spacer(Modifier.height(10.dp))
-                    GlassSurface(
-                        Modifier.fillMaxWidth(0.66f)
-                            .heightIn(max = availableHeight * 0.58f)
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(0.92f)
+                            .widthIn(max = 440.dp)
+                            .heightIn(max = maxHeight * 0.94f)
                     ) {
-                        Column(
-                            modifier = Modifier.verticalScroll(rememberScrollState()),
-                            content = content
-                        )
+                        GlassSurface(Modifier.fillMaxWidth()) { preview() }
+                        Spacer(Modifier.height(10.dp))
+                        GlassSurface(
+                            Modifier.fillMaxWidth(0.66f)
+                                .heightIn(max = availableHeight * 0.58f)
+                        ) {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState())
+                            ) {
+                                content(dismissThen)
+                            }
+                        }
                     }
                 }
             }
@@ -176,17 +224,22 @@ private fun GlassSurface(
 @Composable
 private fun ConfigureGlassWindow(
     dimAmount: Float = 0.44f,
-    blurRadius: Int = 48
+    blurRadius: Int = 48,
+    windowAnimation: Boolean = true
 ) {
     val view = LocalView.current
     SideEffect {
         val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
         window.setDimAmount(dimAmount)
         window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.attributes = window.attributes.apply {
+            windowAnimations = if (windowAnimation) R.style.SweetVideoDialogAnimation else 0
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
             window.attributes = window.attributes.apply {
                 blurBehindRadius = blurRadius
+                windowAnimations = if (windowAnimation) R.style.SweetVideoDialogAnimation else 0
             }
         }
     }

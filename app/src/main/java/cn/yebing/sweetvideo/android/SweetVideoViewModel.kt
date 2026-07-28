@@ -40,6 +40,7 @@ data class SweetVideoUiState(
     val darkTheme: Boolean? = null,
     val keepScreenOn: Boolean = true,
     val gestureControl: Boolean = true,
+    val showHomeFolder: Boolean = true,
     val currentVideo: VideoItem? = null,
     val multiSelectMode: Boolean = false,
     val selectedVideoUris: Set<String> = emptySet(),
@@ -53,8 +54,14 @@ data class SweetVideoUiState(
         }
 
     val folderTabs: List<LibraryFolder>
-        get() = listOf(LibraryFolder(HOME_FOLDER_ID, "首页")) +
-            sortFolders(folders.filter { it.parentId == null || it.parentId == HOME_FOLDER_ID })
+        get() = buildList {
+            if (showHomeFolder) add(LibraryFolder(HOME_FOLDER_ID, "首页"))
+            addAll(
+                sortFolders(
+                    folders.filter { it.parentId == null || it.parentId == HOME_FOLDER_ID }
+                )
+            )
+        }
 
     val folderTree: List<FolderTreeEntry>
         get() {
@@ -147,6 +154,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             },
             keepScreenOn = settings.getBoolean("keep_screen_on", true),
             gestureControl = settings.getBoolean("gesture_control", true),
+            showHomeFolder = settings.getBoolean("show_home_folder", true),
             folderSortMode = runCatching {
                 FolderSortMode.valueOf(
                     settings.getString("folder_sort_mode", FolderSortMode.ADDED.name)
@@ -165,9 +173,25 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     fun refresh() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            val library = repository.loadLibrary()
+            val preview = repository.loadLibraryPreview()
             _uiState.update {
-                it.copy(videos = library.videos, folders = library.folders, isLoading = false)
+                it.copy(
+                    videos = preview.videos,
+                    folders = preview.folders,
+                    isLoading = false
+                )
+            }
+            val library = repository.loadLibrary()
+            val previewUris = preview.videos.map(VideoItem::uri)
+            val currentUris = _uiState.value.videos.map(VideoItem::uri)
+            if (library != preview && currentUris == previewUris) {
+                _uiState.update {
+                    it.copy(
+                        videos = library.videos,
+                        folders = library.folders,
+                        isLoading = false
+                    )
+                }
             }
         }
     }
@@ -422,12 +446,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun clearNotice() = _uiState.update { it.copy(notice = null) }
 
-    fun toggleDisplayMode() {
-        _uiState.update {
-            val mode = if (it.displayMode == DisplayMode.GRID) DisplayMode.LIST else DisplayMode.GRID
-            settings.edit().putBoolean("list_mode", mode == DisplayMode.LIST).apply()
-            it.copy(displayMode = mode)
-        }
+    fun setDisplayMode(mode: DisplayMode) {
+        settings.edit().putBoolean("list_mode", mode == DisplayMode.LIST).apply()
+        _uiState.update { it.copy(displayMode = mode) }
     }
 
     fun setSort(mode: SortMode) {
@@ -462,6 +483,25 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     fun setGestureControl(enabled: Boolean) {
         settings.edit().putBoolean("gesture_control", enabled).apply()
         _uiState.update { it.copy(gestureControl = enabled) }
+    }
+
+    fun setShowHomeFolder(enabled: Boolean) {
+        settings.edit().putBoolean("show_home_folder", enabled).apply()
+        _uiState.update { state ->
+            val fallbackFolderId = state.folders
+                .firstOrNull { it.parentId == null || it.parentId == HOME_FOLDER_ID }
+                ?.id
+                ?: state.folders.firstOrNull()?.id
+                ?: HOME_FOLDER_ID
+            state.copy(
+                showHomeFolder = enabled,
+                selectedFolderId = if (!enabled && state.selectedFolderId == HOME_FOLDER_ID) {
+                    fallbackFolderId
+                } else {
+                    state.selectedFolderId
+                }
+            )
+        }
     }
 
     fun play(video: VideoItem) = _uiState.update { it.copy(currentVideo = video) }

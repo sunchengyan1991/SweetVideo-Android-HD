@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
                         onSearchChange = viewModel::updateSearch,
                         onSelectFolder = viewModel::selectFolder,
                         onSelectSection = viewModel::selectSection,
-                        onToggleDisplayMode = viewModel::toggleDisplayMode,
+                        onDisplayModeChange = viewModel::setDisplayMode,
                         onSort = viewModel::setSort,
                         onFolderSort = viewModel::setFolderSort,
                         onPlay = viewModel::play,
@@ -161,7 +161,8 @@ class MainActivity : ComponentActivity() {
                         onNoticeShown = viewModel::clearNotice,
                         onThemeChange = viewModel::setDarkTheme,
                         onKeepScreenOnChange = viewModel::setKeepScreenOn,
-                        onGestureControlChange = viewModel::setGestureControl
+                        onGestureControlChange = viewModel::setGestureControl,
+                        onShowHomeFolderChange = viewModel::setShowHomeFolder
                     )
                 }
             }
