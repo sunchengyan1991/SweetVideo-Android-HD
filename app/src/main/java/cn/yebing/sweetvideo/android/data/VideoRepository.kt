@@ -43,8 +43,14 @@ class VideoRepository(private val context: Context) {
         File(context.filesDir, "folder_covers").deleteRecursively()
     }
 
+    suspend fun loadLibraryPreview(): LibraryData = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        readSnapshot(migrated) ?: buildFastPreview(migrated)
+    }
+
     suspend fun loadLibrary(): LibraryData = withContext(Dispatchers.IO) {
-        loadLibraryInternal()
+        val migrated = readMigratedStorage()
+        readSnapshot(migrated) ?: loadLibraryInternal(migrated.entries, migrated.folders)
     }
 
     suspend fun addVideos(
@@ -381,7 +387,90 @@ class VideoRepository(private val context: Context) {
                 lastPlayed = recent.optLong(entry.uri, 0)
             )
         }
+        writeSnapshot(videos)
         return LibraryData(videos, migrated.folders)
+    }
+
+    private fun buildFastPreview(migrated: MigratedStorage): LibraryData {
+        val folderNames = migrated.folders.associate { it.id to it.name }
+        val progress = readLongMap(KEY_PROGRESS)
+        val recent = readLongMap(KEY_LAST_PLAYED)
+        val videos = migrated.entries.map { entry ->
+            val uri = Uri.parse(entry.uri)
+            val fallbackTitle = Uri.decode(
+                uri.lastPathSegment?.substringAfterLast('/') ?: "本地视频"
+            )
+            VideoItem(
+                uri = entry.uri,
+                title = entry.customTitle?.takeIf(String::isNotBlank) ?: fallbackTitle,
+                folderId = entry.folderId,
+                folder = folderNames[entry.folderId] ?: "首页",
+                subtitleUri = entry.subtitleUri,
+                positionMs = progress.optLong(entry.uri, 0),
+                lastPlayedAt = recent.optLong(entry.uri, 0)
+            )
+        }
+        return LibraryData(videos, migrated.folders)
+    }
+
+    private fun readSnapshot(migrated: MigratedStorage): LibraryData? {
+        val array = runCatching {
+            JSONArray(preferences.getString(KEY_SNAPSHOT, "[]") ?: "[]")
+        }.getOrNull() ?: return null
+        if (array.length() != migrated.entries.size) return null
+
+        val snapshotByUri = mutableMapOf<String, JSONObject>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: return null
+            val uri = item.optString("uri")
+            if (uri.isBlank()) return null
+            snapshotByUri[uri] = item
+        }
+        if (snapshotByUri.size != migrated.entries.size) return null
+
+        val folderNames = migrated.folders.associate { it.id to it.name }
+        val progress = readLongMap(KEY_PROGRESS)
+        val recent = readLongMap(KEY_LAST_PLAYED)
+        val videos = buildList {
+            migrated.entries.forEach { entry ->
+                val cached = snapshotByUri[entry.uri] ?: return null
+                if (cached.optString("folderId") != entry.folderId) return null
+                add(
+                    VideoItem(
+                        uri = entry.uri,
+                        title = entry.customTitle?.takeIf(String::isNotBlank)
+                            ?: cached.optString("title", "本地视频"),
+                        durationMs = cached.optLong("durationMs", 0),
+                        width = cached.optInt("width", 0),
+                        height = cached.optInt("height", 0),
+                        sizeBytes = cached.optLong("sizeBytes", 0),
+                        folderId = entry.folderId,
+                        folder = folderNames[entry.folderId] ?: "首页",
+                        subtitleUri = entry.subtitleUri,
+                        positionMs = progress.optLong(entry.uri, 0),
+                        lastPlayedAt = recent.optLong(entry.uri, 0)
+                    )
+                )
+            }
+        }
+        return LibraryData(videos, migrated.folders)
+    }
+
+    private fun writeSnapshot(videos: List<VideoItem>) {
+        val array = JSONArray()
+        videos.forEach { video ->
+            array.put(
+                JSONObject()
+                    .put("uri", video.uri)
+                    .put("title", video.title)
+                    .put("durationMs", video.durationMs)
+                    .put("width", video.width)
+                    .put("height", video.height)
+                    .put("sizeBytes", video.sizeBytes)
+                    .put("folderId", video.folderId)
+            )
+        }
+        preferences.edit().putString(KEY_SNAPSHOT, array.toString()).apply()
     }
 
     private fun readMigratedStorage(): MigratedStorage {
@@ -610,6 +699,7 @@ class VideoRepository(private val context: Context) {
         private const val KEY_FOLDERS = "folders_v2"
         private const val KEY_PROGRESS = "progress"
         private const val KEY_LAST_PLAYED = "last_played"
+        private const val KEY_SNAPSHOT = "video_snapshot_v1"
         private const val MAX_DIRECTORY_DEPTH = 48
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts",

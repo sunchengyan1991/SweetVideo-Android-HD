@@ -7,18 +7,29 @@ package cn.yebing.sweetvideo.android.ui
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.util.Rational
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -48,6 +59,7 @@ import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
@@ -156,6 +168,11 @@ fun PlayerScreen(
     var duration by remember { mutableLongStateOf(video.durationMs.coerceAtLeast(1)) }
     var speed by remember { mutableFloatStateOf(1f) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var resizeModeBeforeFullscreen by remember {
+        mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+    }
+    var fullscreenFill by remember { mutableStateOf(false) }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var gestureKind by remember { mutableStateOf<GestureKind?>(null) }
     var gestureValue by remember { mutableFloatStateOf(0f) }
     val audioManager = remember {
@@ -285,6 +302,15 @@ fun PlayerScreen(
             view.keepScreenOn = false
             controller.show(WindowInsetsCompat.Type.systemBars())
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    activity.setPictureInPictureParams(
+                        PictureInPictureParams.Builder()
+                            .setAutoEnterEnabled(false)
+                            .build()
+                    )
+                }
+            }
         }
     }
 
@@ -340,6 +366,7 @@ fun PlayerScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    playerView = this
                 }
             },
             update = {
@@ -414,11 +441,19 @@ fun PlayerScreen(
             }
         )
 
-        if (gestureKind != null) {
+        AnimatedVisibility(
+            visible = gestureKind != null,
+            enter = fadeIn(tween(160)) + scaleIn(
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
+                initialScale = 0.9f
+            ),
+            exit = fadeOut(tween(120)) + scaleOut(tween(140), targetScale = 0.94f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
             Surface(
                 color = Color.Black.copy(alpha = 0.66f),
                 shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.align(Alignment.Center).width(210.dp)
+                modifier = Modifier.width(210.dp)
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -456,19 +491,21 @@ fun PlayerScreen(
 
         AnimatedVisibility(
             visible = controlsVisible && !controlsLocked,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
+            enter = fadeIn(tween(200)) +
+                slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.8f, stiffness = 470f)
+                ) { -it / 2 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it / 2 },
+            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter)
         ) {
-            Box(Modifier.fillMaxSize()) {
-                Box(
-                    Modifier.fillMaxWidth().height(128.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
-                            )
+            Box(
+                Modifier.fillMaxWidth().height(128.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
                         )
-                )
+                    )
+            ) {
                 PlayerTopBar(
                     title = activeVideo.title,
                     onBack = {
@@ -476,15 +513,63 @@ fun PlayerScreen(
                         onBack()
                     },
                     onPictureInPicture = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            val params = PictureInPictureParams.Builder()
-                                .setAspectRatio(
-                                    Rational(
-                                        activeVideo.width.coerceAtLeast(16),
-                                        activeVideo.height.coerceAtLeast(9)
+                        if (
+                            Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                        ) {
+                            Toast.makeText(context, "当前设备不支持画中画", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val width = activeVideo.width.takeIf { it > 0 } ?: 16
+                            val height = activeVideo.height.takeIf { it > 0 } ?: 9
+                            val ratio = width.toFloat() / height.coerceAtLeast(1)
+                            val aspectRatio = if (ratio in (1f / 2.39f)..2.39f) {
+                                Rational(width, height)
+                            } else {
+                                Rational(16, 9)
+                            }
+                            val builder = PictureInPictureParams.Builder()
+                                .setAspectRatio(aspectRatio)
+                            val sourceRect = Rect()
+                            if (playerView?.getGlobalVisibleRect(sourceRect) == true) {
+                                builder.setSourceRectHint(sourceRect)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                builder.setSeamlessResizeEnabled(true)
+                                builder.setAutoEnterEnabled(true)
+                            }
+                            val params = builder.build()
+                            val entered = runCatching {
+                                activity.setPictureInPictureParams(params)
+                                controlsVisible = false
+                                activity.enterPictureInPictureMode(params)
+                            }.getOrDefault(false)
+                            if (!entered) {
+                                controlsVisible = true
+                                Toast.makeText(
+                                    context,
+                                    "画中画权限未开启，即将打开系统设置",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                val packageUri = Uri.parse("package:${context.packageName}")
+                                val opened = runCatching {
+                                    activity.startActivity(
+                                        Intent(
+                                            "android.settings.PICTURE_IN_PICTURE_SETTINGS",
+                                            packageUri
+                                        )
                                     )
-                                ).build()
-                            activity.enterPictureInPictureMode(params)
+                                    true
+                                }.getOrDefault(false)
+                                if (!opened) {
+                                    runCatching {
+                                        activity.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                packageUri
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
                     },
                     onLock = {
@@ -492,48 +577,82 @@ fun PlayerScreen(
                         controlsVisible = false
                     }
                 )
-                PlayerBottomControls(
-                    currentPosition = currentPosition,
-                    duration = duration,
-                    playing = playing,
-                    speed = speed,
-                    resizeMode = resizeMode,
-                    hasPrevious = playlist.indexOfFirst { it.uri == activeVideo.uri } > 0,
-                    hasNext = playlist.indexOfFirst { it.uri == activeVideo.uri } in
-                        0 until playlist.lastIndex,
-                    onSeek = ::seekToPosition,
-                    onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
-                    onPrevious = {
-                        val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
-                        if (index > 0) setVideo(playlist[index - 1])
-                    },
-                    onNext = {
-                        val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
-                        if (index in 0 until playlist.lastIndex) setVideo(playlist[index + 1])
-                    },
-                    onRewind = {
-                        seekBy(-10_000)
-                    },
-                    onForward = {
-                        seekBy(10_000)
-                    },
-                    onSettings = { settingsOpen = true },
-                    onRotate = {
-                        activity.requestedOrientation =
-                            if (activity.requestedOrientation ==
-                                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                            ) {
-                                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                            } else {
-                                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                            }
-                    },
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
             }
         }
 
-        if (controlsLocked) {
+        AnimatedVisibility(
+            visible = controlsVisible && !controlsLocked,
+            enter = fadeIn(tween(200)) +
+                slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.8f, stiffness = 470f)
+                ) { it / 2 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { it / 2 },
+            modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter)
+        ) {
+            PlayerBottomControls(
+                currentPosition = currentPosition,
+                duration = duration,
+                playing = playing,
+                speed = speed,
+                resizeMode = resizeMode,
+                fullscreenFill = fullscreenFill,
+                hasPrevious = playlist.indexOfFirst { it.uri == activeVideo.uri } > 0,
+                hasNext = playlist.indexOfFirst { it.uri == activeVideo.uri } in
+                    0 until playlist.lastIndex,
+                onSeek = ::seekToPosition,
+                onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
+                onPrevious = {
+                    val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
+                    if (index > 0) setVideo(playlist[index - 1])
+                },
+                onNext = {
+                    val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
+                    if (index in 0 until playlist.lastIndex) setVideo(playlist[index + 1])
+                },
+                onRewind = { seekBy(-10_000) },
+                onForward = { seekBy(10_000) },
+                onSettings = { settingsOpen = true },
+                onFullscreen = {
+                    if (fullscreenFill) {
+                        resizeMode = resizeModeBeforeFullscreen
+                        fullscreenFill = false
+                        if (
+                            activity.resources.configuration.orientation ==
+                            Configuration.ORIENTATION_LANDSCAPE &&
+                            activity.resources.configuration.smallestScreenWidthDp < 600
+                        ) {
+                            activity.requestedOrientation =
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                        } else {
+                            activity.requestedOrientation =
+                                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                        Toast.makeText(context, "已恢复画面比例", Toast.LENGTH_SHORT).show()
+                    } else {
+                        resizeModeBeforeFullscreen = resizeMode
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        fullscreenFill = true
+                        if (
+                            activity.resources.configuration.orientation ==
+                            Configuration.ORIENTATION_PORTRAIT
+                        ) {
+                            activity.requestedOrientation =
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                        Toast.makeText(context, "已铺满全屏", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = controlsLocked,
+            enter = fadeIn(tween(180)) +
+                androidx.compose.animation.slideInHorizontally(tween(240)) { -it },
+            exit = fadeOut(tween(130)) +
+                androidx.compose.animation.slideOutHorizontally(tween(180)) { -it },
+            modifier = Modifier.align(Alignment.CenterStart)
+        ) {
             FilledIconButton(
                 onClick = {
                     controlsLocked = false
@@ -543,7 +662,7 @@ fun PlayerScreen(
                     containerColor = Color.Black.copy(alpha = 0.55f),
                     contentColor = Color.White
                 ),
-                modifier = Modifier.align(Alignment.CenterStart).padding(20.dp).size(52.dp)
+                modifier = Modifier.padding(20.dp).size(52.dp)
             ) {
                 Icon(Icons.Rounded.LockOpen, contentDescription = "解锁")
             }
@@ -610,6 +729,7 @@ private fun PlayerBottomControls(
     playing: Boolean,
     speed: Float,
     resizeMode: Int,
+    fullscreenFill: Boolean,
     hasPrevious: Boolean,
     hasNext: Boolean,
     onSeek: (Long) -> Unit,
@@ -619,7 +739,7 @@ private fun PlayerBottomControls(
     onRewind: () -> Unit,
     onForward: () -> Unit,
     onSettings: () -> Unit,
-    onRotate: () -> Unit,
+    onFullscreen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var dragging by remember { mutableStateOf(false) }
@@ -693,7 +813,11 @@ private fun PlayerBottomControls(
             PlayerIconButton(Icons.Rounded.FastForward, "快进 10 秒", onForward)
             PlayerIconButton(Icons.Rounded.SkipNext, "下一个", onNext, hasNext)
             PlayerIconButton(Icons.Rounded.Settings, "播放设置", onSettings)
-            PlayerIconButton(Icons.Rounded.Fullscreen, "旋转", onRotate)
+            PlayerIconButton(
+                if (fullscreenFill) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                if (fullscreenFill) "退出全屏" else "全屏",
+                onFullscreen
+            )
         }
         Row(
             horizontalArrangement = Arrangement.Center,

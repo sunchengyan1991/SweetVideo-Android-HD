@@ -13,8 +13,8 @@ android {
         applicationId = "cn.yebing.sweetvideo.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5.0-hd"
+        versionCode = 10
+        versionName = "1.5.4-hd"
 
         vectorDrawables {
             useSupportLibrary = true
