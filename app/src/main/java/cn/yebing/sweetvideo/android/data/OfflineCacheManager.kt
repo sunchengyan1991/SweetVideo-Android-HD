@@ -1,7 +1,9 @@
 package cn.yebing.sweetvideo.android.data
 
+import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
@@ -16,7 +18,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -41,7 +46,7 @@ data class OfflineCacheStatus(
             (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
         } else {
             null
-    }
+        }
 }
 
 data class OfflineCacheMoveResult(
@@ -49,22 +54,44 @@ data class OfflineCacheMoveResult(
     val failedCount: Int
 )
 
-class OfflineCacheManager(context: Context) {
+/**
+ * Persistent application-level queue layered over Android DownloadManager.
+ *
+ * Only [maxConcurrentDownloads] tasks are submitted to DownloadManager. Tasks that have not
+ * acquired a slot remain in our own queue, so a large batch cannot permanently exhaust the
+ * system queue. DownloadManager keeps active transfers alive across process restarts and resumes
+ * HTTP range downloads where the server supports it. The persisted system ID is reconciled on
+ * every launch; missing, failed and stalled jobs are returned to the application queue.
+ */
+@SuppressLint("ApplySharedPref")
+class OfflineCacheManager(
+    context: Context,
+    private val resolveDownloadUrl: suspend (Long) -> String
+) {
     private val appContext = context.applicationContext
     private val downloadManager =
         appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
     private val preferences =
         appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val queueMutex = GLOBAL_QUEUE_MUTEX
+    private val _maxConcurrentDownloads = MutableStateFlow(readConcurrency())
+    val maxConcurrentDownloads: StateFlow<Int> = _maxConcurrentDownloads.asStateFlow()
     private val _statuses = MutableStateFlow(loadInitialStatuses())
     val statuses: StateFlow<Map<String, OfflineCacheStatus>> = _statuses.asStateFlow()
 
     fun startMonitoring(scope: CoroutineScope) {
         scope.launch(Dispatchers.IO) {
             while (isActive) {
-                reconcile()
-                delay(1_000)
+                runCatching {
+                    queueMutex.withLock { reconcileLocked() }
+                }
+                delay(MONITOR_INTERVAL_MS)
             }
         }
+    }
+
+    suspend fun reconcileNow() = withContext(Dispatchers.IO) {
+        queueMutex.withLock { reconcileLocked() }
     }
 
     fun cachedPlaybackUri(videoUri: String): String? {
@@ -74,31 +101,339 @@ class OfflineCacheManager(context: Context) {
         return null
     }
 
-    suspend fun enqueue(video: VideoItem, downloadUrl: String): Boolean =
-        withContext(Dispatchers.IO) {
-            if (cachedPlaybackUri(video.uri) != null) return@withContext false
-            if (findPendingByVideoUri(video.uri) != null) return@withContext false
+    suspend fun enqueue(video: VideoItem): Boolean = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            if (cachedPlaybackUri(video.uri) != null) return@withLock false
+            val remoteId = video.remoteFileId ?: return@withLock false
+            val tasks = readTasks().toMutableList()
+            val existingIndex = tasks.indexOfFirst { it.videoUri == video.uri }
+            if (existingIndex >= 0 && tasks[existingIndex].state != OfflineCacheState.FAILED) {
+                return@withLock false
+            }
 
-            val remoteId = video.remoteFileId ?: return@withContext false
-            val extension = video.title.substringAfterLast('.', "mp4")
+            val destination = cacheDestination(video)
+            val now = System.currentTimeMillis()
+            val task = CacheTask(
+                videoUri = video.uri,
+                remoteFileId = remoteId,
+                title = video.title,
+                path = destination.absolutePath,
+                totalBytes = video.sizeBytes.coerceAtLeast(0),
+                state = OfflineCacheState.QUEUED,
+                createdAt = if (existingIndex >= 0) tasks[existingIndex].createdAt else now,
+                updatedAt = now,
+                lastProgressAt = now
+            )
+            if (existingIndex >= 0) tasks[existingIndex] = task else tasks += task
+            writeTasks(tasks)
+            publishStatuses(tasks)
+            true
+        }
+    }
+
+    suspend fun setMaxConcurrentDownloads(value: Int) = withContext(Dispatchers.IO) {
+        require(value in ALLOWED_CONCURRENCY) { "不支持的缓存并发数：$value" }
+        queueMutex.withLock {
+            preferences.edit().putInt(KEY_CONCURRENCY, value).commit()
+            _maxConcurrentDownloads.value = value
+            reconcileLocked()
+        }
+    }
+
+    suspend fun cancel(videoUri: String) = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            val tasks = readTasks().toMutableList()
+            val task = tasks.firstOrNull { it.videoUri == videoUri } ?: return@withLock
+            task.downloadId?.let { runCatching { downloadManager.remove(it) } }
+            deleteIncompleteDestination(task.path)
+            tasks.removeAll { it.videoUri == videoUri }
+            writeTasks(tasks)
+            publishStatuses(tasks)
+            reconcileLocked()
+        }
+    }
+
+    suspend fun cancelAll(videoUris: Collection<String>): Int = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            val targets = videoUris.toSet()
+            if (targets.isEmpty()) return@withLock 0
+            val tasks = readTasks().toMutableList()
+            val matches = tasks.filter { it.videoUri in targets }
+            matches.forEach { task ->
+                task.downloadId?.let { runCatching { downloadManager.remove(it) } }
+                deleteIncompleteDestination(task.path)
+            }
+            tasks.removeAll { it.videoUri in targets }
+            writeTasks(tasks)
+            publishStatuses(tasks)
+            reconcileLocked()
+            matches.size
+        }
+    }
+
+    suspend fun removeCached(videoUri: String) = withContext(Dispatchers.IO) {
+        cancel(videoUri)
+        queueMutex.withLock {
+            val completed = readCompleted()
+            completedLocation(completed, videoUri)?.let(::deleteLocation)
+            completed.remove(videoUri)
+            writeCompleted(completed)
+            publishStatuses(readTasks())
+        }
+    }
+
+    suspend fun removeCachedFiles(videoUris: Collection<String>): Int =
+        withContext(Dispatchers.IO) {
+            val targets = videoUris.distinct()
+            cancelAll(targets)
+            queueMutex.withLock {
+                val completed = readCompleted()
+                var removed = 0
+                targets.forEach { videoUri ->
+                    val location = completedLocation(completed, videoUri)
+                    if (location != null) {
+                        deleteLocation(location)
+                        completed.remove(videoUri)
+                        removed++
+                    }
+                }
+                writeCompleted(completed)
+                publishStatuses(readTasks())
+                removed
+            }
+        }
+
+    suspend fun moveCachedFiles(
+        videoUris: Collection<String>,
+        destinationTreeUri: Uri,
+        titles: Map<String, String>
+    ): OfflineCacheMoveResult = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            val destinationDirectory =
+                DocumentFile.fromTreeUri(appContext, destinationTreeUri)
+                    ?.takeIf { it.isDirectory && it.canWrite() }
+                    ?: return@withLock OfflineCacheMoveResult(0, videoUris.size)
+            val completed = readCompleted()
+            var moved = 0
+            var failed = 0
+
+            videoUris.distinct().forEach { videoUri ->
+                val sourceLocation = completedLocation(completed, videoUri)
+                val input = sourceLocation?.let(::openLocationInputStream)
+                if (sourceLocation == null || input == null) {
+                    failed++
+                    return@forEach
+                }
+                val title = titles[videoUri]
+                    ?: completedTitle(completed, videoUri)
+                    ?: Uri.parse(sourceLocation).lastPathSegment
+                    ?: "缓存视频.mp4"
+                val target = createUniqueFile(destinationDirectory, title)
+                if (target == null) {
+                    input.close()
+                    failed++
+                    return@forEach
+                }
+                val copied = runCatching {
+                    input.use { source ->
+                        val output = appContext.contentResolver.openOutputStream(target.uri, "w")
+                            ?: error("无法写入目标目录")
+                        output.use { destination ->
+                            source.copyTo(destination, DEFAULT_BUFFER_SIZE)
+                        }
+                    }
+                    locationSize(target.uri.toString()) > 0
+                }.getOrDefault(false)
+
+                if (copied) {
+                    deleteLocation(sourceLocation)
+                    writeCompletedEntry(
+                        completed = completed,
+                        videoUri = videoUri,
+                        location = target.uri.toString(),
+                        title = title
+                    )
+                    moved++
+                } else {
+                    runCatching { target.delete() }
+                    failed++
+                }
+            }
+            writeCompleted(completed)
+            publishStatuses(readTasks())
+            OfflineCacheMoveResult(moved, failed)
+        }
+    }
+
+    private suspend fun reconcileLocked() {
+        val tasks = readTasks().toMutableList()
+        val completed = readCompleted()
+        val now = System.currentTimeMillis()
+        var changed = false
+
+        tasks.toList().forEach { original ->
+            val index = tasks.indexOfFirst { it.videoUri == original.videoUri }
+            if (index < 0 || original.downloadId == null) return@forEach
+            val reconciled = reconcileSystemTask(original, completed, now)
+            when {
+                reconciled == null -> {
+                    tasks.removeAt(index)
+                    changed = true
+                }
+                reconciled != original -> {
+                    tasks[index] = reconciled
+                    changed = true
+                }
+            }
+        }
+
+        val activeCount = tasks.count { it.downloadId != null }
+        val candidates = OfflineCacheQueuePolicy.selectNext(
+            tasks = tasks,
+            maxConcurrent = _maxConcurrentDownloads.value,
+            activeCount = activeCount,
+            isEligible = {
+                    it.downloadId == null &&
+                        it.state == OfflineCacheState.QUEUED &&
+                        it.nextAttemptAt <= now
+            },
+            createdAt = CacheTask::createdAt
+        )
+        if (candidates.isNotEmpty()) {
+            candidates.forEach { candidate ->
+                val index = tasks.indexOfFirst { it.videoUri == candidate.videoUri }
+                if (index < 0) return@forEach
+                tasks[index] = submitTask(candidate, now)
+                changed = true
+            }
+        }
+
+        if (changed) {
+            writeTasks(tasks)
+            writeCompleted(completed)
+        }
+        validateCompleted(completed)
+        publishStatuses(tasks)
+    }
+
+    private fun reconcileSystemTask(
+        task: CacheTask,
+        completed: JSONObject,
+        now: Long
+    ): CacheTask? {
+        val downloadId = task.downloadId ?: return task
+        val cursor = runCatching {
+            downloadManager.query(DownloadManager.Query().setFilterById(downloadId))
+        }.getOrNull()
+        if (cursor == null) {
+            return retryOrFail(task, "系统缓存服务暂时不可用", now)
+        }
+        cursor.use {
+            if (!it.moveToFirst()) {
+                return retryOrFail(task, "系统缓存任务已失效，正在恢复", now)
+            }
+            val systemState = it.intColumn(DownloadManager.COLUMN_STATUS)
+            val downloaded = it.longColumn(
+                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR
+            ).coerceAtLeast(0)
+            val total = it.longColumn(
+                DownloadManager.COLUMN_TOTAL_SIZE_BYTES
+            ).coerceAtLeast(0)
+            val madeProgress = downloaded > task.downloadedBytes
+            val progressAt = if (madeProgress) now else task.lastProgressAt
+
+            return when (systemState) {
+                DownloadManager.STATUS_SUCCESSFUL -> {
+                    val file = File(task.path)
+                    if (file.isFile && file.length() > 0) {
+                        writeCompletedEntry(
+                            completed = completed,
+                            videoUri = task.videoUri,
+                            location = Uri.fromFile(file).toString(),
+                            title = task.title.ifBlank { file.name }
+                        )
+                        null
+                    } else {
+                        retryOrFail(task, "缓存文件写入失败，正在恢复", now)
+                    }
+                }
+                DownloadManager.STATUS_FAILED -> {
+                    val reason = it.intColumn(DownloadManager.COLUMN_REASON)
+                    retryOrFail(task, "缓存失败（$reason），正在重试", now)
+                }
+                DownloadManager.STATUS_RUNNING -> {
+                    if (now - progressAt >= STALLED_DOWNLOAD_MS) {
+                        runCatching { downloadManager.remove(downloadId) }
+                        retryOrFail(task, "缓存长时间无进度，已自动恢复", now)
+                    } else {
+                        task.copy(
+                            state = OfflineCacheState.DOWNLOADING,
+                            downloadedBytes = downloaded,
+                            totalBytes = total.takeIf { value -> value > 0 }
+                                ?: task.totalBytes,
+                            updatedAt = now,
+                            lastProgressAt = progressAt,
+                            message = null
+                        )
+                    }
+                }
+                DownloadManager.STATUS_PAUSED -> {
+                    val reason = it.intColumn(DownloadManager.COLUMN_REASON)
+                    val recoverableStall = reason == DownloadManager.PAUSED_UNKNOWN ||
+                        reason == DownloadManager.PAUSED_WAITING_TO_RETRY
+                    if (recoverableStall && now - progressAt >= STALLED_DOWNLOAD_MS) {
+                        runCatching { downloadManager.remove(downloadId) }
+                        retryOrFail(task, "系统缓存任务长期暂停，已自动恢复", now)
+                    } else {
+                        task.copy(
+                            state = OfflineCacheState.QUEUED,
+                            downloadedBytes = downloaded,
+                            totalBytes = total.takeIf { value -> value > 0 }
+                                ?: task.totalBytes,
+                            updatedAt = now,
+                            lastProgressAt = progressAt,
+                            message = pausedMessage(reason)
+                        )
+                    }
+                }
+                DownloadManager.STATUS_PENDING -> {
+                    if (now - progressAt >= STALLED_DOWNLOAD_MS) {
+                        runCatching { downloadManager.remove(downloadId) }
+                        retryOrFail(task, "系统任务长时间未启动，已自动恢复", now)
+                    } else {
+                        task.copy(
+                            state = OfflineCacheState.QUEUED,
+                            downloadedBytes = downloaded,
+                            totalBytes = total.takeIf { value -> value > 0 }
+                                ?: task.totalBytes,
+                            updatedAt = now,
+                            lastProgressAt = progressAt,
+                            message = "等待系统缓存服务"
+                        )
+                    }
+                }
+                else -> retryOrFail(task, "系统缓存任务状态异常，已自动恢复", now)
+            }
+        }
+    }
+
+    private suspend fun submitTask(task: CacheTask, now: Long): CacheTask {
+        val destination = File(task.path)
+        destination.parentFile?.mkdirs()
+        if (destination.isFile && destination.length() == 0L) destination.delete()
+
+        return runCatching {
+            val downloadUrl = resolveDownloadUrl(task.remoteFileId)
+            val extension = task.title.substringAfterLast('.', "mp4")
                 .lowercase()
                 .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
                 ?: "mp4"
-            val safeTitle = video.title.substringBeforeLast('.', video.title)
-                .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
-                .take(60)
-                .ifBlank { "video" }
-            val fileName = "${remoteId}_${safeTitle}.$extension"
-            val relativePath = "$CACHE_DIRECTORY/$fileName"
-            val destination = File(
-                appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
-                relativePath
-            )
-            destination.parentFile?.mkdirs()
-            if (destination.exists()) destination.delete()
-
+            val relativePath = destination.relativeTo(
+                appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                    ?: error("外部存储不可用")
+            ).path
             val request = DownloadManager.Request(Uri.parse(downloadUrl))
-                .setTitle(video.title)
+                .setTitle(task.title)
                 .setDescription("流心播放器正在缓存百度网盘视频")
                 .setMimeType(videoMimeType(extension))
                 .addRequestHeader("User-Agent", BaiduNetdiskClient.USER_AGENT)
@@ -112,240 +447,103 @@ class OfflineCacheManager(context: Context) {
                     Environment.DIRECTORY_MOVIES,
                     relativePath
                 )
-
             val downloadId = downloadManager.enqueue(request)
-            writePending(
-                readPending().put(
-                    downloadId.toString(),
-                    JSONObject()
-                        .put("videoUri", video.uri)
-                        .put("title", video.title)
-                        .put("path", destination.absolutePath)
-                )
+            task.copy(
+                downloadId = downloadId,
+                state = OfflineCacheState.QUEUED,
+                attempts = task.attempts + 1,
+                updatedAt = now,
+                lastProgressAt = now,
+                nextAttemptAt = 0,
+                message = "等待开始缓存"
             )
-            updateStatus(
-                OfflineCacheStatus(
-                    videoUri = video.uri,
-                    state = OfflineCacheState.QUEUED,
-                    totalBytes = video.sizeBytes
+        }.getOrElse { error ->
+            val attempts = task.attempts + 1
+            if (attempts >= MAX_ATTEMPTS) {
+                task.copy(
+                    downloadId = null,
+                    state = OfflineCacheState.FAILED,
+                    attempts = attempts,
+                    updatedAt = now,
+                    message = error.message ?: "无法创建缓存任务"
                 )
-            )
-            true
-        }
-
-    suspend fun cancel(videoUri: String) = withContext(Dispatchers.IO) {
-        val pending = readPending()
-        val match = findPendingByVideoUri(videoUri, pending) ?: return@withContext
-        downloadManager.remove(match.first)
-        File(match.second.optString("path")).delete()
-        pending.remove(match.first.toString())
-        writePending(pending)
-        _statuses.value = _statuses.value - videoUri
-    }
-
-    suspend fun removeCached(videoUri: String) = withContext(Dispatchers.IO) {
-        cancel(videoUri)
-        val completed = readCompleted()
-        completedLocation(completed, videoUri)?.let(::deleteLocation)
-        completed.remove(videoUri)
-        writeCompleted(completed)
-        _statuses.value = _statuses.value - videoUri
-    }
-
-    suspend fun moveCachedFiles(
-        videoUris: Collection<String>,
-        destinationTreeUri: Uri,
-        titles: Map<String, String>
-    ): OfflineCacheMoveResult = withContext(Dispatchers.IO) {
-        val destinationDirectory =
-            DocumentFile.fromTreeUri(appContext, destinationTreeUri)
-                ?.takeIf { it.isDirectory && it.canWrite() }
-                ?: return@withContext OfflineCacheMoveResult(0, videoUris.size)
-        val completed = readCompleted()
-        var moved = 0
-        var failed = 0
-
-        videoUris.distinct().forEach { videoUri ->
-            val sourceLocation = completedLocation(completed, videoUri)
-            val input = sourceLocation?.let(::openLocationInputStream)
-            if (sourceLocation == null || input == null) {
-                failed++
-                return@forEach
-            }
-            val title = titles[videoUri]
-                ?: completedTitle(completed, videoUri)
-                ?: Uri.parse(sourceLocation).lastPathSegment
-                ?: "缓存视频.mp4"
-            val target = createUniqueFile(destinationDirectory, title)
-            if (target == null) {
-                input.close()
-                failed++
-                return@forEach
-            }
-            val copied = runCatching {
-                input.use { source ->
-                    val output = appContext.contentResolver.openOutputStream(target.uri, "w")
-                        ?: error("无法写入目标目录")
-                    output.use { destination -> source.copyTo(destination, DEFAULT_BUFFER_SIZE) }
-                }
-                locationSize(target.uri.toString()) > 0
-            }.getOrDefault(false)
-
-            if (copied) {
-                deleteLocation(sourceLocation)
-                writeCompletedEntry(
-                    completed = completed,
-                    videoUri = videoUri,
-                    location = target.uri.toString(),
-                    title = title
-                )
-                val size = locationSize(target.uri.toString())
-                updateStatus(
-                    OfflineCacheStatus(
-                        videoUri = videoUri,
-                        state = OfflineCacheState.CACHED,
-                        downloadedBytes = size,
-                        totalBytes = size
-                    )
-                )
-                moved++
             } else {
-                runCatching { target.delete() }
-                failed++
-            }
-        }
-        writeCompleted(completed)
-        OfflineCacheMoveResult(moved, failed)
-    }
-
-    private fun reconcile() {
-        val pending = readPending()
-        if (pending.length() == 0) {
-            validateCompleted()
-            return
-        }
-        val completed = readCompleted()
-        val ids = pending.keys().asSequence().mapNotNull(String::toLongOrNull).toList()
-        ids.forEach { id ->
-            val metadata = pending.optJSONObject(id.toString()) ?: return@forEach
-            val videoUri = metadata.optString("videoUri")
-            if (videoUri.isBlank()) return@forEach
-            downloadManager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
-                if (!cursor.moveToFirst()) {
-                    updateStatus(
-                        OfflineCacheStatus(
-                            videoUri,
-                            OfflineCacheState.FAILED,
-                            message = "缓存任务已失效，请重新缓存"
-                        )
-                    )
-                    pending.remove(id.toString())
-                    return@use
-                }
-                val status = cursor.getInt(
-                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
+                task.copy(
+                    downloadId = null,
+                    state = OfflineCacheState.QUEUED,
+                    attempts = attempts,
+                    updatedAt = now,
+                    nextAttemptAt = now + retryDelay(attempts),
+                    message = error.message ?: "创建缓存任务失败，稍后重试"
                 )
-                val downloaded = cursor.getLong(
-                    cursor.getColumnIndexOrThrow(
-                        DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR
-                    )
-                ).coerceAtLeast(0)
-                val total = cursor.getLong(
-                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                ).coerceAtLeast(0)
-                when (status) {
-                    DownloadManager.STATUS_SUCCESSFUL -> {
-                        val path = metadata.optString("path")
-                        val file = File(path)
-                        if (file.isFile && file.length() > 0) {
-                            writeCompletedEntry(
-                                completed = completed,
-                                videoUri = videoUri,
-                                location = Uri.fromFile(file).toString(),
-                                title = metadata.optString("title").ifBlank { file.name }
-                            )
-                            updateStatus(
-                                OfflineCacheStatus(
-                                    videoUri,
-                                    OfflineCacheState.CACHED,
-                                    file.length(),
-                                    file.length()
-                                )
-                            )
-                        } else {
-                            updateStatus(
-                                OfflineCacheStatus(
-                                    videoUri,
-                                    OfflineCacheState.FAILED,
-                                    message = "缓存文件写入失败"
-                                )
-                            )
-                        }
-                        pending.remove(id.toString())
-                    }
-                    DownloadManager.STATUS_FAILED -> {
-                        val reason = cursor.getInt(
-                            cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)
-                        )
-                        updateStatus(
-                            OfflineCacheStatus(
-                                videoUri,
-                                OfflineCacheState.FAILED,
-                                downloaded,
-                                total,
-                                "缓存失败（$reason），可重新尝试"
-                            )
-                        )
-                        pending.remove(id.toString())
-                    }
-                    DownloadManager.STATUS_RUNNING -> updateStatus(
-                        OfflineCacheStatus(
-                            videoUri,
-                            OfflineCacheState.DOWNLOADING,
-                            downloaded,
-                            total
-                        )
-                    )
-                    else -> updateStatus(
-                        OfflineCacheStatus(
-                            videoUri,
-                            OfflineCacheState.QUEUED,
-                            downloaded,
-                            total
-                        )
-                    )
-                }
             }
         }
-        writePending(pending)
-        writeCompleted(completed)
     }
 
-    private fun validateCompleted() {
+    private fun retryOrFail(task: CacheTask, message: String, now: Long): CacheTask {
+        task.downloadId?.let { runCatching { downloadManager.remove(it) } }
+        val attempts = task.attempts.coerceAtLeast(1)
+        return if (attempts >= MAX_ATTEMPTS) {
+            task.copy(
+                downloadId = null,
+                state = OfflineCacheState.FAILED,
+                updatedAt = now,
+                message = message.removeSuffix("，正在重试")
+            )
+        } else {
+            task.copy(
+                downloadId = null,
+                state = OfflineCacheState.QUEUED,
+                updatedAt = now,
+                nextAttemptAt = now + retryDelay(attempts),
+                message = message
+            )
+        }
+    }
+
+    private fun publishStatuses(tasks: List<CacheTask>) {
+        val result = mutableMapOf<String, OfflineCacheStatus>()
         val completed = readCompleted()
+        completed.keys().forEach { videoUri ->
+            val location = completedLocation(completed, videoUri)
+            val size = location?.let(::locationSize) ?: 0L
+            if (size > 0) {
+                result[videoUri] = OfflineCacheStatus(
+                    videoUri = videoUri,
+                    state = OfflineCacheState.CACHED,
+                    downloadedBytes = size,
+                    totalBytes = size
+                )
+            }
+        }
+        tasks.forEach { task ->
+            result[task.videoUri] = OfflineCacheStatus(
+                videoUri = task.videoUri,
+                state = task.state,
+                downloadedBytes = task.downloadedBytes,
+                totalBytes = task.totalBytes,
+                message = task.message
+            )
+        }
+        _statuses.value = result
+    }
+
+    private fun validateCompleted(completed: JSONObject = readCompleted()) {
         var changed = false
-        val statuses = _statuses.value.toMutableMap()
         completed.keys().asSequence().toList().forEach { videoUri ->
             val location = completedLocation(completed, videoUri)
             val size = location?.let(::locationSize) ?: 0L
             if (location == null || size <= 0) {
                 completed.remove(videoUri)
-                statuses.remove(videoUri)
                 changed = true
-            } else {
-                statuses[videoUri] = OfflineCacheStatus(
-                    videoUri,
-                    OfflineCacheState.CACHED,
-                    size,
-                    size
-                )
             }
         }
         if (changed) writeCompleted(completed)
-        _statuses.value = statuses
     }
 
     private fun loadInitialStatuses(): Map<String, OfflineCacheStatus> {
+        migrateLegacyPendingDownloads()
+        val tasks = readTasks()
         val result = mutableMapOf<String, OfflineCacheStatus>()
         val completed = readCompleted()
         completed.keys().forEach { videoUri ->
@@ -360,30 +558,78 @@ class OfflineCacheManager(context: Context) {
                 )
             }
         }
-        val pending = readPending()
-        pending.keys().forEach { key ->
-            pending.optJSONObject(key)?.optString("videoUri")
-                ?.takeIf(String::isNotBlank)
-                ?.let { result[it] = OfflineCacheStatus(it, OfflineCacheState.QUEUED) }
+        tasks.forEach { task ->
+            result[task.videoUri] = OfflineCacheStatus(
+                videoUri = task.videoUri,
+                state = task.state,
+                downloadedBytes = task.downloadedBytes,
+                totalBytes = task.totalBytes,
+                message = task.message
+            )
         }
         return result
     }
 
-    private fun updateStatus(value: OfflineCacheStatus) {
-        _statuses.value = _statuses.value + (value.videoUri to value)
+    private fun migrateLegacyPendingDownloads() {
+        if (preferences.getBoolean(KEY_LEGACY_MIGRATED, false)) return
+        val tasks = readTasks().toMutableList()
+        val legacy = readLegacyPending()
+        val completed = readCompleted()
+        val now = System.currentTimeMillis()
+        legacy.keys().forEach { key ->
+            val metadata = legacy.optJSONObject(key) ?: return@forEach
+            val videoUri = metadata.optString("videoUri")
+            val downloadId = key.toLongOrNull()
+            val remoteFileId = videoUri.substringAfterLast('/').toLongOrNull()
+            if (
+                videoUri.isBlank() ||
+                downloadId == null ||
+                remoteFileId == null ||
+                tasks.any { it.videoUri == videoUri }
+            ) {
+                return@forEach
+            }
+            val completedLocation = completedLocation(completed, videoUri)
+            if (completedLocation != null && locationSize(completedLocation) > 0) {
+                runCatching { downloadManager.remove(downloadId) }
+                return@forEach
+            }
+            tasks += CacheTask(
+                videoUri = videoUri,
+                remoteFileId = remoteFileId,
+                title = metadata.optString("title").ifBlank { "百度网盘视频.mp4" },
+                path = metadata.optString("path"),
+                state = OfflineCacheState.QUEUED,
+                downloadId = downloadId,
+                attempts = 1,
+                createdAt = now,
+                updatedAt = now,
+                lastProgressAt = now,
+                message = "正在恢复旧缓存任务"
+            )
+        }
+        writeTasks(tasks)
+        preferences.edit()
+            .putString(KEY_LEGACY_PENDING, "{}")
+            .putBoolean(KEY_LEGACY_MIGRATED, true)
+            .commit()
     }
 
-    private fun findPendingByVideoUri(
-        videoUri: String,
-        pending: JSONObject = readPending()
-    ): Pair<Long, JSONObject>? {
-        pending.keys().forEach { key ->
-            val metadata = pending.optJSONObject(key) ?: return@forEach
-            if (metadata.optString("videoUri") == videoUri) {
-                return key.toLongOrNull()?.let { it to metadata }
-            }
-        }
-        return null
+    private fun cacheDestination(video: VideoItem): File {
+        val remoteId = requireNotNull(video.remoteFileId)
+        val extension = video.title.substringAfterLast('.', "mp4")
+            .lowercase()
+            .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
+            ?: "mp4"
+        val safeTitle = video.title.substringBeforeLast('.', video.title)
+            .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
+            .take(60)
+            .ifBlank { "video" }
+        val fileName = "${remoteId}_${safeTitle}.$extension"
+        return File(
+            appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
+            "$CACHE_DIRECTORY/$fileName"
+        )
     }
 
     private fun removeCompleted(videoUri: String) {
@@ -476,6 +722,12 @@ class OfflineCacheManager(context: Context) {
         }.getOrDefault(false)
     }
 
+    private fun deleteIncompleteDestination(path: String) {
+        if (path.isBlank()) return
+        val file = File(path)
+        if (file.isFile) runCatching { file.delete() }
+    }
+
     private fun createUniqueFile(directory: DocumentFile, title: String): DocumentFile? {
         val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank {
             "缓存视频.mp4"
@@ -496,21 +748,39 @@ class OfflineCacheManager(context: Context) {
         return runCatching { directory.createFile(mimeType, candidate) }.getOrNull()
     }
 
-    private fun readPending(): JSONObject = runCatching {
-        JSONObject(preferences.getString(KEY_PENDING, "{}") ?: "{}")
-    }.getOrDefault(JSONObject())
-
-    private fun writePending(value: JSONObject) {
-        preferences.edit().putString(KEY_PENDING, value.toString()).apply()
+    private fun readTasks(): List<CacheTask> {
+        val array = runCatching {
+            JSONArray(preferences.getString(KEY_TASKS, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        return buildList {
+            for (index in 0 until array.length()) {
+                array.optJSONObject(index)?.toCacheTask()?.let(::add)
+            }
+        }.distinctBy(CacheTask::videoUri)
     }
+
+    private fun writeTasks(tasks: List<CacheTask>) {
+        val array = JSONArray()
+        tasks.forEach { array.put(it.toJson()) }
+        preferences.edit().putString(KEY_TASKS, array.toString()).commit()
+    }
+
+    private fun readLegacyPending(): JSONObject = runCatching {
+        JSONObject(preferences.getString(KEY_LEGACY_PENDING, "{}") ?: "{}")
+    }.getOrDefault(JSONObject())
 
     private fun readCompleted(): JSONObject = runCatching {
         JSONObject(preferences.getString(KEY_COMPLETED, "{}") ?: "{}")
     }.getOrDefault(JSONObject())
 
     private fun writeCompleted(value: JSONObject) {
-        preferences.edit().putString(KEY_COMPLETED, value.toString()).apply()
+        preferences.edit().putString(KEY_COMPLETED, value.toString()).commit()
     }
+
+    private fun readConcurrency(): Int =
+        preferences.getInt(KEY_CONCURRENCY, DEFAULT_CONCURRENCY)
+            .takeIf { it in ALLOWED_CONCURRENCY }
+            ?: DEFAULT_CONCURRENCY
 
     private fun videoMimeType(extension: String): String = when (extension) {
         "ts", "m2ts" -> "video/mp2t"
@@ -519,10 +789,97 @@ class OfflineCacheManager(context: Context) {
         else -> "video/mp4"
     }
 
-    private companion object {
-        const val PREFERENCES = "sweet_video_offline_cache"
-        const val KEY_PENDING = "pending_downloads"
-        const val KEY_COMPLETED = "completed_files"
-        const val CACHE_DIRECTORY = "SweetVideoOffline"
+    private fun Cursor.intColumn(name: String): Int =
+        getInt(getColumnIndexOrThrow(name))
+
+    private fun Cursor.longColumn(name: String): Long =
+        getLong(getColumnIndexOrThrow(name))
+
+    private fun pausedMessage(reason: Int): String = when (reason) {
+        DownloadManager.PAUSED_WAITING_TO_RETRY -> "网络异常，等待系统重试"
+        DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "等待网络连接"
+        DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "等待 Wi-Fi 连接"
+        else -> "缓存已暂停（$reason）"
+    }
+
+    private fun retryDelay(attempts: Int): Long =
+        (BASE_RETRY_DELAY_MS * (1L shl (attempts - 1).coerceIn(0, 4)))
+            .coerceAtMost(MAX_RETRY_DELAY_MS)
+
+    private data class CacheTask(
+        val videoUri: String,
+        val remoteFileId: Long,
+        val title: String,
+        val path: String,
+        val totalBytes: Long = 0,
+        val downloadedBytes: Long = 0,
+        val state: OfflineCacheState = OfflineCacheState.QUEUED,
+        val downloadId: Long? = null,
+        val attempts: Int = 0,
+        val createdAt: Long,
+        val updatedAt: Long,
+        val lastProgressAt: Long,
+        val nextAttemptAt: Long = 0,
+        val message: String? = null
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("videoUri", videoUri)
+            .put("remoteFileId", remoteFileId)
+            .put("title", title)
+            .put("path", path)
+            .put("totalBytes", totalBytes)
+            .put("downloadedBytes", downloadedBytes)
+            .put("state", state.name)
+            .put("downloadId", downloadId ?: 0)
+            .put("attempts", attempts)
+            .put("createdAt", createdAt)
+            .put("updatedAt", updatedAt)
+            .put("lastProgressAt", lastProgressAt)
+            .put("nextAttemptAt", nextAttemptAt)
+            .put("message", message ?: "")
+    }
+
+    private fun JSONObject.toCacheTask(): CacheTask? {
+        val videoUri = optString("videoUri")
+        val remoteFileId = optLong("remoteFileId", 0)
+        if (videoUri.isBlank() || remoteFileId <= 0) return null
+        val now = System.currentTimeMillis()
+        return CacheTask(
+            videoUri = videoUri,
+            remoteFileId = remoteFileId,
+            title = optString("title").ifBlank { "百度网盘视频.mp4" },
+            path = optString("path"),
+            totalBytes = optLong("totalBytes", 0).coerceAtLeast(0),
+            downloadedBytes = optLong("downloadedBytes", 0).coerceAtLeast(0),
+            state = runCatching {
+                OfflineCacheState.valueOf(optString("state"))
+            }.getOrDefault(OfflineCacheState.QUEUED),
+            downloadId = optLong("downloadId", 0).takeIf { it > 0 },
+            attempts = optInt("attempts", 0).coerceAtLeast(0),
+            createdAt = optLong("createdAt", now),
+            updatedAt = optLong("updatedAt", now),
+            lastProgressAt = optLong("lastProgressAt", now),
+            nextAttemptAt = optLong("nextAttemptAt", 0),
+            message = optString("message").takeIf(String::isNotBlank)
+        )
+    }
+
+    companion object {
+        val ALLOWED_CONCURRENCY = listOf(1, 3, 5, 10, 15, 20)
+
+        private val GLOBAL_QUEUE_MUTEX = Mutex()
+        private const val PREFERENCES = "sweet_video_offline_cache"
+        private const val KEY_TASKS = "cache_tasks_v2"
+        private const val KEY_LEGACY_PENDING = "pending_downloads"
+        private const val KEY_LEGACY_MIGRATED = "pending_downloads_migrated_v2"
+        private const val KEY_COMPLETED = "completed_files"
+        private const val KEY_CONCURRENCY = "max_concurrent_downloads"
+        private const val CACHE_DIRECTORY = "SweetVideoOffline"
+        private const val DEFAULT_CONCURRENCY = 3
+        private const val MAX_ATTEMPTS = 4
+        private const val MONITOR_INTERVAL_MS = 1_000L
+        private const val STALLED_DOWNLOAD_MS = 15 * 60_000L
+        private const val BASE_RETRY_DELAY_MS = 5_000L
+        private const val MAX_RETRY_DELAY_MS = 60_000L
     }
 }

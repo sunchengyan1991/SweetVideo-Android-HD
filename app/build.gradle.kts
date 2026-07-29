@@ -25,8 +25,8 @@ android {
         applicationId = "cn.yebing.sweetvideo.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.8.0-hd"
+        versionCode = 14
+        versionName = "1.9.0-hd"
         buildConfigField(
             "String",
             "BAIDU_APP_KEY",
@@ -90,5 +90,6 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.6.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

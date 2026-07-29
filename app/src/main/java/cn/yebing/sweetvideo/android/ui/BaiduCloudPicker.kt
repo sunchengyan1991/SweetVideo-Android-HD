@@ -65,14 +65,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import cn.yebing.sweetvideo.android.BuildConfig
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduSessionStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
 fun BaiduCloudPickerDialog(
     onDismiss: () -> Unit,
-    onImport: (List<BaiduCloudFile>) -> Unit
+    onImport: (BaiduImportRequest) -> Unit
 ) {
     val context = LocalContext.current
     val sessionStore = remember { BaiduSessionStore(context.applicationContext) }
@@ -80,10 +83,13 @@ fun BaiduCloudPickerDialog(
     var authorized by remember { mutableStateOf(client.hasUsableSession) }
     var currentPath by remember { mutableStateOf("/") }
     var files by remember { mutableStateOf<List<BaiduCloudFile>>(emptyList()) }
-    var selectedFiles by remember {
+    var selectedItems by remember {
         mutableStateOf<Map<Long, BaiduCloudFile>>(emptyMap())
     }
     var loading by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
+    var importProgress by remember { mutableStateOf("") }
+    var importJob by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -119,11 +125,23 @@ fun BaiduCloudPickerDialog(
     }
 
     BackHandler {
-        if (currentPath == "/") onDismiss() else load(parentPath(currentPath))
+        if (importing) {
+            importJob?.cancel()
+        } else if (currentPath == "/") {
+            onDismiss()
+        } else {
+            load(parentPath(currentPath))
+        }
     }
+    val currentVideos = files.filter { !it.isDirectory && it.isVideo }
+    val allCurrentVideosSelected = currentVideos.isNotEmpty() &&
+        currentVideos.all { it.fsId in selectedItems }
 
     GlassDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            importJob?.cancel()
+            onDismiss()
+        },
         modifier = Modifier.fillMaxWidth().fillMaxHeight(0.9f)
     ) {
         Row(
@@ -160,11 +178,35 @@ fun BaiduCloudPickerDialog(
                     WebViewDatabase.getInstance(context).clearFormData()
                     authorized = false
                     files = emptyList()
-                    selectedFiles = emptyMap()
+                    selectedItems = emptyMap()
                 }
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
                 Text("切换账号", Modifier.padding(start = 6.dp))
+            }
+        }
+        HorizontalDivider()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp)
+        ) {
+            Text(
+                "点击文件夹进入，长按可递归选择整个文件夹",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                enabled = currentVideos.isNotEmpty() && !importing,
+                onClick = {
+                    selectedItems = if (allCurrentVideosSelected) {
+                        selectedItems - currentVideos.map(BaiduCloudFile::fsId).toSet()
+                    } else {
+                        selectedItems + currentVideos.associateBy(BaiduCloudFile::fsId)
+                    }
+                }
+            ) {
+                Text(if (allCurrentVideosSelected) "取消全选" else "全选视频")
             }
         }
         HorizontalDivider()
@@ -212,7 +254,7 @@ fun BaiduCloudPickerDialog(
                         .heightIn(min = 220.dp)
                 ) {
                     items(files, key = { "${it.fsId}:${it.path}" }) { file ->
-                        val selected = file.fsId in selectedFiles
+                        val selected = file.fsId in selectedItems
                         Surface(
                             color = if (selected) {
                                 MaterialTheme.colorScheme.primaryContainer
@@ -224,12 +266,23 @@ fun BaiduCloudPickerDialog(
                                     if (file.isDirectory) {
                                         load(file.path)
                                     } else {
-                                        selectedFiles = if (selected) {
-                                            selectedFiles - file.fsId
+                                        selectedItems = if (selected) {
+                                            selectedItems - file.fsId
                                         } else {
-                                            selectedFiles + (file.fsId to file)
+                                            selectedItems + (file.fsId to file)
                                         }
                                     }
+                                },
+                                onLongClick = if (file.isDirectory) {
+                                    {
+                                        selectedItems = if (selected) {
+                                            selectedItems - file.fsId
+                                        } else {
+                                            selectedItems + (file.fsId to file)
+                                        }
+                                    }
+                                } else {
+                                    null
                                 }
                             )
                         ) {
@@ -254,7 +307,17 @@ fun BaiduCloudPickerDialog(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (!file.isDirectory) {
+                                    if (file.isDirectory) {
+                                        Text(
+                                            if (selected) "已选择整个文件夹" else "长按选择整个文件夹",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    } else {
                                         Text(
                                             cloudFileDescription(file),
                                             style = MaterialTheme.typography.bodySmall,
@@ -283,23 +346,83 @@ fun BaiduCloudPickerDialog(
             modifier = Modifier.fillMaxWidth().padding(16.dp)
         ) {
             Text(
-                if (selectedFiles.isEmpty()) "请选择视频" else "已选 ${selectedFiles.size} 个",
+                when {
+                    importing -> importProgress
+                    selectedItems.isEmpty() -> "请选择视频或长按选择文件夹"
+                    else -> "已选 ${selectedItems.size} 项"
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = onDismiss) { Text("取消") }
+            if (importing) {
+                CircularProgressIndicator(Modifier.size(22.dp))
+                TextButton(onClick = { importJob?.cancel() }) { Text("停止") }
+            } else {
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
             Spacer(Modifier.size(8.dp))
             Button(
-                enabled = selectedFiles.isNotEmpty(),
+                enabled = selectedItems.isNotEmpty() && !importing,
                 onClick = {
-                    onImport(selectedFiles.values.toList())
+                    val selection = selectedItems.values.toList()
+                    importJob = scope.launch {
+                        importing = true
+                        error = null
+                        try {
+                            val selectedDirectories = selection.filter(BaiduCloudFile::isDirectory)
+                            val discovered = selection
+                                .filter { !it.isDirectory && it.isVideo }
+                                .associateByTo(linkedMapOf(), BaiduCloudFile::fsId)
+                            val pending = ArrayDeque(
+                                selectedDirectories.map(BaiduCloudFile::path)
+                            )
+                            val visited = mutableSetOf<String>()
+                            while (pending.isNotEmpty()) {
+                                val directory = pending.removeFirst()
+                                if (!visited.add(directory)) continue
+                                if (visited.size > MAX_RECURSIVE_DIRECTORIES) {
+                                    error = "所选目录层级过多，请分批导入"
+                                    return@launch
+                                }
+                                importProgress =
+                                    "正在扫描 ${visited.size} 个文件夹 · ${discovered.size} 个视频"
+                                val page = client.listDirectory(directory)
+                                page.files.forEach { child ->
+                                    if (child.isDirectory) {
+                                        pending.addLast(child.path)
+                                    } else if (child.isVideo) {
+                                        discovered[child.fsId] = child
+                                    }
+                                }
+                            }
+                            if (discovered.isEmpty()) {
+                                error = "所选项目中没有可导入的视频"
+                            } else {
+                                onImport(
+                                    BaiduImportRequest(
+                                        files = discovered.values.toList(),
+                                        directoryRoots = selectedDirectories
+                                            .map(BaiduCloudFile::path)
+                                    )
+                                )
+                            }
+                        } catch (_: CancellationException) {
+                            importProgress = "已停止扫描"
+                        } catch (failure: Exception) {
+                            error = failure.message ?: "递归读取网盘目录失败"
+                            if (!client.hasUsableSession) authorized = false
+                        } finally {
+                            importing = false
+                            importJob = null
+                        }
+                    }
                 }
             ) {
                 Text(
-                    if (selectedFiles.isEmpty()) {
+                    if (selectedItems.isEmpty()) {
                         "确定添加"
                     } else {
-                        "确定添加（${selectedFiles.size}）"
+                        "确定添加（${selectedItems.size}）"
                     }
                 )
             }
@@ -472,6 +595,7 @@ private fun BaiduAuthorizationDialog(
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+private const val MAX_RECURSIVE_DIRECTORIES = 5_000
 
 private fun parentPath(path: String): String {
     val clean = path.trimEnd('/')

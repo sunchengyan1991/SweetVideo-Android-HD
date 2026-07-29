@@ -41,6 +41,11 @@ data class BaiduFilePage(
     val hasMore: Boolean
 )
 
+data class BaiduImportRequest(
+    val files: List<BaiduCloudFile>,
+    val directoryRoots: List<String> = emptyList()
+)
+
 class BaiduApiException(
     val errno: Int,
     override val message: String
