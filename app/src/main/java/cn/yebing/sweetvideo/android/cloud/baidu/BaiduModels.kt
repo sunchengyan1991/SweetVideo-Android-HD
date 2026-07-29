@@ -17,7 +17,8 @@ data class BaiduCloudFile(
     val durationMs: Long = 0,
     val width: Int = 0,
     val height: Int = 0,
-    val thumbnailUrl: String? = null
+    val thumbnailUrl: String? = null,
+    val resolutionHint: String? = null
 ) {
     val stableUri: String
         get() = "baidupan://file/$fsId"
@@ -39,6 +40,16 @@ data class BaiduCloudFile(
 data class BaiduFilePage(
     val files: List<BaiduCloudFile>,
     val hasMore: Boolean
+)
+
+data class BaiduVideoMetadata(
+    val fsId: Long,
+    val durationMs: Long = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val thumbnailUrl: String? = null,
+    val resolutionHint: String? = null,
+    val probeUrl: String? = null
 )
 
 data class BaiduImportRequest(

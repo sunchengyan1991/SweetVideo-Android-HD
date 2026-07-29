@@ -12,7 +12,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 val SweetBlue = Color(0xFF15559A)
-val SweetBrightBlue = Color(0xFF0A59F7)
 val SweetLightBackground = Color(0xFFF0F0F0)
 val SweetDarkBackground = Color(0xFF202020)
 val SweetLightCard = Color(0xFFFFFFFF)

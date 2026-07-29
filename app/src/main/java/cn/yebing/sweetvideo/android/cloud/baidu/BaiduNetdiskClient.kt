@@ -1,6 +1,8 @@
 package cn.yebing.sweetvideo.android.cloud.baidu
 
+import android.media.MediaMetadataRetriever
 import cn.yebing.sweetvideo.android.BuildConfig
+import cn.yebing.sweetvideo.android.model.normalizeResolutionTag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -131,6 +133,80 @@ class BaiduNetdiskClient(
         else "$dlink${if ('?' in dlink) '&' else '?'}access_token=${encode(token)}"
     }
 
+    suspend fun loadVideoMetadata(
+        fileIds: Collection<Long>
+    ): Map<Long, BaiduVideoMetadata> = withContext(Dispatchers.IO) {
+        val result = mutableMapOf<Long, BaiduVideoMetadata>()
+        fileIds.asSequence()
+            .filter { it > 0 }
+            .distinct()
+            .chunked(MAX_METADATA_BATCH)
+            .forEach { batch ->
+                val fsids = JSONArray().apply { batch.forEach { put(it) } }
+                val json = requestJson(
+                    METADATA_ENDPOINT,
+                    linkedMapOf(
+                        "method" to "filemetas",
+                        "fsids" to fsids.toString(),
+                        "dlink" to "1",
+                        "thumb" to "1",
+                        "extra" to "1"
+                    )
+                )
+                val values = json.optJSONArray("list") ?: JSONArray()
+                for (index in 0 until values.length()) {
+                    val metadata = values.optJSONObject(index)?.toVideoMetadata() ?: continue
+                    if (metadata.fsId > 0) result[metadata.fsId] = metadata
+                }
+            }
+        result
+    }
+
+    suspend fun probeVideoMetadata(
+        fileId: Long,
+        providedUrl: String? = null
+    ): BaiduVideoMetadata? =
+        withContext(Dispatchers.IO) {
+            if (fileId <= 0) return@withContext null
+            val playbackUrl = providedUrl
+                ?.takeIf(String::isNotBlank)
+                ?.let(::authenticatedDownloadUrl)
+                ?: resolvePlaybackUrl(fileId)
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(
+                    playbackUrl,
+                    mapOf("User-Agent" to USER_AGENT)
+                )
+                var width = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+                )?.toIntOrNull() ?: 0
+                var height = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+                )?.toIntOrNull() ?: 0
+                val rotation = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                )?.toIntOrNull() ?: 0
+                if (rotation == 90 || rotation == 270) {
+                    val originalWidth = width
+                    width = height
+                    height = originalWidth
+                }
+                BaiduVideoMetadata(
+                    fsId = fileId,
+                    durationMs = retriever.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_DURATION
+                    )?.toLongOrNull() ?: 0,
+                    width = width,
+                    height = height
+                ).takeIf {
+                    it.durationMs > 0 || (it.width > 0 && it.height > 0)
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
     private fun requestJson(
         endpoint: String,
         parameters: LinkedHashMap<String, String>
@@ -166,14 +242,8 @@ class BaiduNetdiskClient(
             ?: throw BaiduApiException(111, "百度网盘授权已过期，请重新登录")
 
     private fun JSONObject.toCloudFile(): BaiduCloudFile {
-        val mediaInfo = optJSONObject("media_info")
-        val videoInfo = mediaInfo?.optJSONObject("video_info")
+        val metadata = toVideoMetadata()
         val thumbs = optJSONObject("thumbs")
-        val durationSeconds = when {
-            optLong("duration", 0) > 0 -> optLong("duration")
-            mediaInfo?.optLong("duration", 0) ?: 0 > 0 -> mediaInfo?.optLong("duration") ?: 0
-            else -> videoInfo?.optLong("duration", 0) ?: 0
-        }
         return BaiduCloudFile(
             fsId = optLong("fs_id"),
             path = optString("path"),
@@ -182,14 +252,96 @@ class BaiduNetdiskClient(
             },
             isDirectory = optInt("isdir", 0) == 1,
             sizeBytes = optLong("size", 0),
-            durationMs = durationSeconds * 1000L,
-            width = videoInfo?.optInt("width", 0) ?: optInt("width", 0),
-            height = videoInfo?.optInt("height", 0) ?: optInt("height", 0),
+            durationMs = metadata.durationMs,
+            width = metadata.width,
+            height = metadata.height,
             thumbnailUrl = sequenceOf("url3", "url2", "url1")
                 .mapNotNull { key -> thumbs?.optString(key)?.takeIf(String::isNotBlank) }
-                .firstOrNull()
+                .firstOrNull(),
+            resolutionHint = metadata.resolutionHint
         )
     }
+
+    private fun JSONObject.toVideoMetadata(): BaiduVideoMetadata {
+        val sources = flattenedObjects()
+        var width = sources.firstPositiveInt(WIDTH_KEYS)
+        var height = sources.firstPositiveInt(HEIGHT_KEYS)
+        val resolutionValue = sources.asSequence()
+            .flatMap { source -> source.resolutionValues() }
+            .firstOrNull { normalizeResolutionTag(it) != null }
+        RESOLUTION_PATTERN.find(resolutionValue.orEmpty())?.let { resolution ->
+            if (width <= 0) {
+                width = resolution.groupValues[1].toIntOrNull() ?: 0
+            }
+            if (height <= 0) {
+                height = resolution.groupValues[2].toIntOrNull() ?: 0
+            }
+        }
+        val durationSeconds = sources.asSequence()
+            .flatMap { source -> DURATION_KEYS.asSequence().map { source.optLong(it, 0) } }
+            .firstOrNull { it > 0 }
+            ?: 0
+        val thumbs = optJSONObject("thumbs")
+        return BaiduVideoMetadata(
+            fsId = optLong("fs_id"),
+            durationMs = durationSeconds * 1000L,
+            width = width,
+            height = height,
+            thumbnailUrl = sequenceOf("url3", "url2", "url1")
+                .mapNotNull { key -> thumbs?.optString(key)?.takeIf(String::isNotBlank) }
+                .firstOrNull(),
+            resolutionHint = resolutionValue,
+            probeUrl = optString("dlink").takeIf(String::isNotBlank)
+        )
+    }
+
+    private fun authenticatedDownloadUrl(dlink: String): String {
+        if (dlink.contains("access_token=")) return dlink
+        val token = requiredSession().accessToken
+        return "$dlink${if ('?' in dlink) '&' else '?'}access_token=${encode(token)}"
+    }
+
+    private fun JSONObject.flattenedObjects(): List<JSONObject> {
+        val result = mutableListOf<JSONObject>()
+        fun collect(value: Any?, depth: Int) {
+            if (depth > 5 || value == null || value == JSONObject.NULL) return
+            when (value) {
+                is JSONObject -> {
+                    result += value
+                    value.keys().forEach { key -> collect(value.opt(key), depth + 1) }
+                }
+                is JSONArray -> {
+                    for (index in 0 until value.length()) {
+                        collect(value.opt(index), depth + 1)
+                    }
+                }
+                is String -> {
+                    val clean = value.trim()
+                    when {
+                        clean.startsWith("{") -> runCatching { JSONObject(clean) }
+                            .getOrNull()
+                            ?.let { collect(it, depth + 1) }
+                        clean.startsWith("[") -> runCatching { JSONArray(clean) }
+                            .getOrNull()
+                            ?.let { collect(it, depth + 1) }
+                    }
+                }
+            }
+        }
+        collect(this, 0)
+        return result
+    }
+
+    private fun JSONObject.resolutionValues(): Sequence<String> =
+        RESOLUTION_KEYS.asSequence()
+            .map { optString(it) }
+            .filter(String::isNotBlank)
+
+    private fun List<JSONObject>.firstPositiveInt(keys: Set<String>): Int =
+        asSequence()
+            .flatMap { source -> keys.asSequence().map { source.optInt(it, 0) } }
+            .firstOrNull { it > 0 }
+            ?: 0
 
     private fun errorMessage(errno: Int): String = when (errno) {
         6, 110, 111, -6 -> "百度网盘授权已过期，请重新登录"
@@ -214,6 +366,21 @@ class BaiduNetdiskClient(
         private const val METADATA_ENDPOINT =
             "https://pan.baidu.com/rest/2.0/xpan/multimedia"
         private const val MAX_LIST_PAGES = 25
+        private const val MAX_METADATA_BATCH = 100
+        private val RESOLUTION_PATTERN = Regex("""(\d{2,5})\s*[xX×*]\s*(\d{2,5})""")
+        private val WIDTH_KEYS = setOf(
+            "width", "video_width", "display_width", "coded_width"
+        )
+        private val HEIGHT_KEYS = setOf(
+            "height", "video_height", "display_height", "coded_height"
+        )
+        private val DURATION_KEYS = setOf(
+            "duration", "video_duration", "duration_seconds"
+        )
+        private val RESOLUTION_KEYS = setOf(
+            "resolution", "video_resolution", "dimension", "dimensions",
+            "definition", "quality", "clarity", "video_size"
+        )
         private val AUTH_ERRORS = setOf(6, 110, 111, -6)
     }
 }

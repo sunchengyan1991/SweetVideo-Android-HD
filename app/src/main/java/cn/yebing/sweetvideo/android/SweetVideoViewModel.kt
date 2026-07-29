@@ -9,7 +9,9 @@ import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduSessionStore
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduVideoMetadata
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
+import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
 import cn.yebing.sweetvideo.android.data.VideoRepository
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
@@ -21,9 +23,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 
 enum class DisplayMode { GRID, LIST }
 enum class SortMode { ADDED, NAME, DURATION, RECENT }
@@ -65,6 +74,39 @@ data class SweetVideoUiState(
             folders.firstOrNull { it.id == selectedFolderId }?.name ?: "首页"
         }
 
+    val selectedFolderPath: List<LibraryFolder>
+        get() {
+            if (selectedFolderId == HOME_FOLDER_ID) return emptyList()
+            val foldersById = folders.associateBy(LibraryFolder::id)
+            val path = mutableListOf<LibraryFolder>()
+            val visited = mutableSetOf<String>()
+            var current = foldersById[selectedFolderId]
+            while (current != null && visited.add(current.id)) {
+                path += current
+                current = current.parentId
+                    ?.takeUnless { it == HOME_FOLDER_ID }
+                    ?.let(foldersById::get)
+            }
+            return path.asReversed()
+        }
+
+    val selectedRootFolderId: String
+        get() = if (selectedFolderId == HOME_FOLDER_ID) {
+            HOME_FOLDER_ID
+        } else {
+            selectedFolderPath.firstOrNull()?.id ?: selectedFolderId
+        }
+
+    val selectedParentFolderId: String?
+        get() = selectedFolderPath.dropLast(1).lastOrNull()?.id
+
+    val currentSubfolders: List<LibraryFolder>
+        get() = if (selectedFolderId == HOME_FOLDER_ID) {
+            emptyList()
+        } else {
+            sortFolders(folders.filter { it.parentId == selectedFolderId })
+        }
+
     val folderTabs: List<LibraryFolder>
         get() = buildList {
             if (showHomeFolder) add(LibraryFolder(HOME_FOLDER_ID, "首页"))
@@ -101,8 +143,11 @@ data class SweetVideoUiState(
             if (section == HomeSection.RECENT) {
                 result = result.filter { it.lastPlayedAt > 0 }
             } else if (selectedFolderId != HOME_FOLDER_ID) {
-                val acceptedFolders = descendantIds(selectedFolderId)
-                result = result.filter { it.folderId in acceptedFolders }
+                result = if (folders.any { it.parentId == selectedFolderId }) {
+                    emptySequence()
+                } else {
+                    result.filter { it.folderId == selectedFolderId }
+                }
             }
             if (search.isNotBlank()) {
                 result = result.filter { it.title.contains(search, ignoreCase = true) }
@@ -121,6 +166,13 @@ data class SweetVideoUiState(
         if (folderId == HOME_FOLDER_ID) return videos.size
         val accepted = descendantIds(folderId)
         return videos.count { it.folderId in accepted }
+    }
+
+    fun folderPreviewVideo(folderId: String): VideoItem? {
+        val accepted = descendantIds(folderId)
+        return videos.firstOrNull {
+            it.folderId in accepted && !it.thumbnailUrl.isNullOrBlank()
+        } ?: videos.firstOrNull { it.folderId in accepted }
     }
 
     fun isFolderDescendant(folderId: String, possibleParentId: String): Boolean =
@@ -150,6 +202,23 @@ data class SweetVideoUiState(
     }
 }
 
+private fun List<VideoItem>.withCachedDimensions(
+    statuses: Map<String, OfflineCacheStatus>
+): List<VideoItem> = map { video ->
+    val status = statuses[video.uri]
+    if (
+        video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+        status?.state == OfflineCacheState.CACHED &&
+        status.width > 0 &&
+        status.height > 0 &&
+        (video.width <= 0 || video.height <= 0)
+    ) {
+        video.copy(width = status.width, height = status.height)
+    } else {
+        video
+    }
+}
+
 class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = VideoRepository(application)
     private val baiduClient = BaiduNetdiskClient(BaiduSessionStore(application))
@@ -160,6 +229,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private val settings =
         application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
     private val folderReorderMutex = Mutex()
+    private val baiduMetadataMutex = Mutex()
+    private val baiduMetadataProbeSemaphore = Semaphore(3)
+    private val baiduMetadataProbeAttempts = mutableSetOf<Long>()
     private val _uiState = MutableStateFlow(
         SweetVideoUiState(
             selectedFolderId = settings.getString(
@@ -194,7 +266,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         offlineCacheManager.startMonitoring(viewModelScope)
         viewModelScope.launch {
             offlineCacheManager.statuses.collectLatest { statuses ->
-                _uiState.update { it.copy(offlineCacheStatuses = statuses) }
+                _uiState.update { state ->
+                    state.copy(
+                        videos = state.videos.withCachedDimensions(statuses),
+                        offlineCacheStatuses = statuses
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -217,7 +294,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             settings.edit().putString(KEY_LAST_SELECTED_FOLDER, previewFolderId).apply()
             _uiState.update {
                 it.copy(
-                    videos = preview.videos,
+                    videos = preview.videos.withCachedDimensions(it.offlineCacheStatuses),
                     folders = preview.folders,
                     selectedFolderId = previewFolderId,
                     isLoading = false
@@ -237,13 +314,14 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                         .putString(KEY_LAST_SELECTED_FOLDER, selectedFolderId)
                         .apply()
                     it.copy(
-                        videos = library.videos,
+                        videos = library.videos.withCachedDimensions(it.offlineCacheStatuses),
                         folders = library.folders,
                         selectedFolderId = selectedFolderId,
                         isLoading = false
                     )
                 }
             }
+            refreshMissingBaiduVideoMetadata()
         }
     }
 
@@ -297,6 +375,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     notice = message
                 )
             }
+            refreshMissingBaiduVideoMetadata()
         }
     }
 
@@ -325,6 +404,82 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     notice = message
                 )
             }
+            refreshMissingBaiduVideoMetadata()
+        }
+    }
+
+    private fun refreshMissingBaiduVideoMetadata(
+        requestedFolderId: String = _uiState.value.selectedFolderId
+    ) {
+        if (!baiduClient.hasUsableSession) return
+        viewModelScope.launch {
+            baiduMetadataMutex.withLock {
+                val candidates = _uiState.value.videos.filter {
+                    it.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                        it.remoteFileId != null &&
+                        it.resolutionTag == null &&
+                        (
+                            requestedFolderId == HOME_FOLDER_ID ||
+                                it.folderId == requestedFolderId
+                        )
+                }
+                if (candidates.isEmpty()) return@withLock
+                val apiMetadata = runCatching {
+                    baiduClient.loadVideoMetadata(
+                        candidates.mapNotNull(VideoItem::remoteFileId)
+                    )
+                }.getOrNull().orEmpty()
+                applyBaiduVideoMetadata(apiMetadata)
+
+                val unresolved = _uiState.value.videos
+                    .filter { video ->
+                        video.uri in candidates.map(VideoItem::uri) &&
+                            video.resolutionTag == null
+                    }
+                    .mapNotNull(VideoItem::remoteFileId)
+                    .filter { baiduMetadataProbeAttempts.add(it) }
+                    .take(MAX_REMOTE_METADATA_PROBES)
+                if (unresolved.isEmpty()) return@withLock
+                val probedMetadata = coroutineScope {
+                    unresolved.map { fileId ->
+                        async {
+                            baiduMetadataProbeSemaphore.withPermit {
+                                withTimeoutOrNull(REMOTE_METADATA_TIMEOUT_MS) {
+                                    runCatching {
+                                        baiduClient.probeVideoMetadata(
+                                            fileId = fileId,
+                                            providedUrl = apiMetadata[fileId]?.probeUrl
+                                        )
+                                    }.getOrNull()
+                                }
+                            }
+                        }
+                    }.awaitAll().filterNotNull().associateBy(BaiduVideoMetadata::fsId)
+                }
+                applyBaiduVideoMetadata(probedMetadata)
+            }
+        }
+    }
+
+    private suspend fun applyBaiduVideoMetadata(
+        metadata: Map<Long, BaiduVideoMetadata>
+    ) {
+        if (metadata.isEmpty()) return
+        repository.updateBaiduVideoMetadata(metadata)
+        _uiState.update { state ->
+            state.copy(
+                videos = state.videos.map { video ->
+                    val fileId = video.remoteFileId
+                    val value = fileId?.let(metadata::get) ?: return@map video
+                    video.copy(
+                        durationMs = maxOf(video.durationMs, value.durationMs),
+                        width = value.width.takeIf { it > 0 } ?: video.width,
+                        height = value.height.takeIf { it > 0 } ?: video.height,
+                        thumbnailUrl = value.thumbnailUrl ?: video.thumbnailUrl,
+                        resolutionHint = value.resolutionHint ?: video.resolutionHint
+                    )
+                }
+            )
         }
     }
 
@@ -363,19 +518,84 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         viewModelScope.launch {
-            val result = repository.createFolder(cleanName, parentId)
+            val previousState = _uiState.value
+            val safeParentId = when {
+                parentId == null -> null
+                parentId == HOME_FOLDER_ID -> HOME_FOLDER_ID
+                previousState.folders.any { it.id == parentId } -> parentId
+                else -> null
+            }
+            val existing = previousState.folders.firstOrNull {
+                it.parentId == safeParentId && it.name.equals(cleanName, ignoreCase = true)
+            }
+            if (existing != null) {
+                _uiState.update {
+                    it.copy(
+                        selectedFolderId = existing.id,
+                        section = HomeSection.LIBRARY,
+                        notice = "同名文件夹已存在，已为你打开"
+                    )
+                }
+                return@launch
+            }
+            val nextSortOrder = previousState.folders
+                .filter {
+                    it.parentId?.takeUnless { id -> id == HOME_FOLDER_ID } ==
+                        safeParentId?.takeUnless { id -> id == HOME_FOLDER_ID }
+                }
+                .maxOfOrNull(LibraryFolder::sortOrder)
+                ?.plus(1)
+                ?: 0
+            val optimisticFolder = LibraryFolder(
+                id = UUID.randomUUID().toString(),
+                name = cleanName,
+                parentId = safeParentId,
+                sortOrder = nextSortOrder
+            )
             _uiState.update {
                 it.copy(
-                    videos = result.library.videos,
-                    folders = result.library.folders,
-                    selectedFolderId = result.folder.id,
+                    folders = it.folders + optimisticFolder,
+                    selectedFolderId = optimisticFolder.id,
                     section = HomeSection.LIBRARY,
-                    notice = if (result.created) {
-                        "文件夹“${result.folder.name}”已创建"
-                    } else {
-                        "同名文件夹已存在，已为你打开"
-                    }
+                    notice = "正在创建“${optimisticFolder.name}”…"
                 )
+            }
+            folderReorderMutex.withLock {
+                runCatching {
+                    repository.createFolder(
+                        name = cleanName,
+                        parentId = safeParentId,
+                        requestedFolderId = optimisticFolder.id
+                    )
+                }.onSuccess { result ->
+                    _uiState.update {
+                        it.copy(
+                            folders = result.folders,
+                            selectedFolderId = result.folder.id,
+                            notice = if (result.created) {
+                                "文件夹“${result.folder.name}”已创建"
+                            } else {
+                                "同名文件夹已存在，已为你打开"
+                            }
+                        )
+                    }
+                }.onFailure {
+                    _uiState.update { current ->
+                        current.copy(
+                            folders = current.folders.filterNot {
+                                it.id == optimisticFolder.id
+                            },
+                            selectedFolderId = if (
+                                current.selectedFolderId == optimisticFolder.id
+                            ) {
+                                previousState.selectedFolderId
+                            } else {
+                                current.selectedFolderId
+                            },
+                            notice = "文件夹创建失败，请重试"
+                        )
+                    }
+                }
             }
         }
     }
@@ -665,6 +885,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 selectedVideoUris = emptySet()
             )
         }
+        refreshMissingBaiduVideoMetadata(folderId)
     }
 
     fun selectSection(section: HomeSection) = _uiState.update {
@@ -725,15 +946,35 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     .putString("folder_sort_mode", FolderSortMode.ADDED.name)
                     .putBoolean("folder_sort_ascending", true)
                     .apply()
-                val library = repository.reorderFolder(folderId, targetIndex)
+                val optimisticSiblings = siblings.toMutableList().apply {
+                    add(targetIndex, removeAt(currentIndex))
+                }
+                val optimisticOrder = optimisticSiblings
+                    .mapIndexed { index, folder -> folder.id to index.toLong() }
+                    .toMap()
+                val optimisticFolders = state.folders.map { folder ->
+                    optimisticOrder[folder.id]?.let { order -> folder.copy(sortOrder = order) }
+                        ?: folder
+                }
                 _uiState.update {
                     it.copy(
-                        videos = library.videos,
-                        folders = library.folders,
+                        folders = optimisticFolders,
                         folderSortMode = FolderSortMode.ADDED,
                         folderAscending = true
                     )
                 }
+                runCatching { repository.reorderFolder(folderId, targetIndex) }
+                    .onSuccess { persistedFolders ->
+                        _uiState.update { it.copy(folders = persistedFolders) }
+                    }
+                    .onFailure {
+                        _uiState.update {
+                            it.copy(
+                                folders = state.folders,
+                                notice = "文件夹顺序保存失败，请重试"
+                            )
+                        }
+                    }
             }
         }
     }
@@ -884,5 +1125,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     private companion object {
         const val KEY_LAST_SELECTED_FOLDER = "last_selected_folder_id"
+        const val MAX_REMOTE_METADATA_PROBES = 30
+        const val REMOTE_METADATA_TIMEOUT_MS = 15_000L
     }
 }

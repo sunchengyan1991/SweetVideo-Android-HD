@@ -4,12 +4,14 @@ import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.Context
 import android.database.Cursor
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.resolutionTagFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -39,7 +41,9 @@ data class OfflineCacheStatus(
     val state: OfflineCacheState,
     val downloadedBytes: Long = 0,
     val totalBytes: Long = 0,
-    val message: String? = null
+    val message: String? = null,
+    val width: Int = 0,
+    val height: Int = 0
 ) {
     val progress: Float?
         get() = if (totalBytes > 0) {
@@ -47,6 +51,9 @@ data class OfflineCacheStatus(
         } else {
             null
         }
+
+    val resolutionTag: String?
+        get() = resolutionTagFor(width, height)
 }
 
 data class OfflineCacheMoveResult(
@@ -504,18 +511,28 @@ class OfflineCacheManager(
     private fun publishStatuses(tasks: List<CacheTask>) {
         val result = mutableMapOf<String, OfflineCacheStatus>()
         val completed = readCompleted()
-        completed.keys().forEach { videoUri ->
-            val location = completedLocation(completed, videoUri)
-            val size = location?.let(::locationSize) ?: 0L
+        var completedChanged = false
+        completed.keys().asSequence().toList().forEach { videoUri ->
+            val location = completedLocation(completed, videoUri) ?: return@forEach
+            val size = locationSize(location)
             if (size > 0) {
+                val dimensions = ensureCompletedDimensions(
+                    completed = completed,
+                    videoUri = videoUri,
+                    location = location
+                )
+                completedChanged = completedChanged || dimensions.changed
                 result[videoUri] = OfflineCacheStatus(
                     videoUri = videoUri,
                     state = OfflineCacheState.CACHED,
                     downloadedBytes = size,
-                    totalBytes = size
+                    totalBytes = size,
+                    width = dimensions.width,
+                    height = dimensions.height
                 )
             }
         }
+        if (completedChanged) writeCompleted(completed)
         tasks.forEach { task ->
             result[task.videoUri] = OfflineCacheStatus(
                 videoUri = task.videoUri,
@@ -550,11 +567,14 @@ class OfflineCacheManager(
             val location = completedLocation(completed, videoUri)
             val size = location?.let(::locationSize) ?: 0L
             if (size > 0) {
+                val dimensions = completedDimensions(completed, videoUri)
                 result[videoUri] = OfflineCacheStatus(
                     videoUri,
                     OfflineCacheState.CACHED,
                     size,
-                    size
+                    size,
+                    width = dimensions.first,
+                    height = dimensions.second
                 )
             }
         }
@@ -658,13 +678,85 @@ class OfflineCacheManager(
         location: String,
         title: String
     ) {
+        val dimensions = probeVideoDimensions(location)
         completed.put(
             videoUri,
             JSONObject()
                 .put("location", location)
                 .put("title", title)
                 .put("cachedAt", System.currentTimeMillis())
+                .put("width", dimensions.first)
+                .put("height", dimensions.second)
+                .put("metadataChecked", true)
         )
+    }
+
+    private fun completedDimensions(
+        completed: JSONObject,
+        videoUri: String
+    ): Pair<Int, Int> {
+        val value = completed.optJSONObject(videoUri) ?: return 0 to 0
+        return value.optInt("width", 0) to value.optInt("height", 0)
+    }
+
+    private fun ensureCompletedDimensions(
+        completed: JSONObject,
+        videoUri: String,
+        location: String
+    ): CachedDimensions {
+        val current = completed.optJSONObject(videoUri)
+        val storedWidth = current?.optInt("width", 0) ?: 0
+        val storedHeight = current?.optInt("height", 0) ?: 0
+        if (
+            (storedWidth > 0 && storedHeight > 0) ||
+            current?.optBoolean("metadataChecked", false) == true
+        ) {
+            return CachedDimensions(storedWidth, storedHeight, false)
+        }
+        val dimensions = probeVideoDimensions(location)
+        val updated = current ?: JSONObject()
+            .put("location", location)
+            .put(
+                "title",
+                Uri.parse(location).lastPathSegment ?: "缓存视频"
+            )
+            .put("cachedAt", System.currentTimeMillis())
+        updated.put("width", dimensions.first)
+            .put("height", dimensions.second)
+            .put("metadataChecked", true)
+        completed.put(videoUri, updated)
+        return CachedDimensions(dimensions.first, dimensions.second, true)
+    }
+
+    private fun probeVideoDimensions(location: String): Pair<Int, Int> {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val uri = Uri.parse(normalizedLocation(location))
+            if (uri.scheme.isNullOrBlank()) {
+                retriever.setDataSource(location)
+            } else {
+                retriever.setDataSource(appContext, uri)
+            }
+            var width = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+            )?.toIntOrNull() ?: 0
+            var height = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+            )?.toIntOrNull() ?: 0
+            val rotation = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+            )?.toIntOrNull() ?: 0
+            if (rotation == 90 || rotation == 270) {
+                val originalWidth = width
+                width = height
+                height = originalWidth
+            }
+            width to height
+        } catch (_: Exception) {
+            0 to 0
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun normalizedLocation(value: String): String {
@@ -805,6 +897,12 @@ class OfflineCacheManager(
     private fun retryDelay(attempts: Int): Long =
         (BASE_RETRY_DELAY_MS * (1L shl (attempts - 1).coerceIn(0, 4)))
             .coerceAtMost(MAX_RETRY_DELAY_MS)
+
+    private data class CachedDimensions(
+        val width: Int,
+        val height: Int,
+        val changed: Boolean
+    )
 
     private data class CacheTask(
         val videoUri: String,
