@@ -12,6 +12,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +34,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        hideSystemBars()
         incomingVideoUri = extractVideoUri(intent)
 
         setContent {
@@ -127,6 +130,7 @@ class MainActivity : ComponentActivity() {
                         onDisplayModeChange = viewModel::setDisplayMode,
                         onSort = viewModel::setSort,
                         onFolderSort = viewModel::setFolderSort,
+                        onReorderFolder = viewModel::reorderFolder,
                         onPlay = viewModel::play,
                         onRemove = viewModel::removeVideo,
                         onPickVideos = {
@@ -165,6 +169,7 @@ class MainActivity : ComponentActivity() {
                         onCacheSelectedVideos = viewModel::cacheSelectedVideos,
                         onCacheVideo = viewModel::cacheVideo,
                         onCancelOfflineCache = viewModel::cancelOfflineCache,
+                        onCancelOfflineCaches = viewModel::cancelOfflineCaches,
                         onRemoveOfflineCache = viewModel::removeOfflineCache,
                         onMoveOfflineCaches = { uris ->
                             pendingCacheMoveUris = uris.toSet()
@@ -189,14 +194,15 @@ class MainActivity : ComponentActivity() {
                         onThemeChange = viewModel::setDarkTheme,
                         onKeepScreenOnChange = viewModel::setKeepScreenOn,
                         onGestureControlChange = viewModel::setGestureControl,
-                        onShowHomeFolderChange = viewModel::setShowHomeFolder
+                        onShowHomeFolderChange = viewModel::setShowHomeFolder,
+                        onCacheConcurrencyChange = viewModel::setCacheConcurrency
                     )
                     if (baiduPickerOpen) {
                         BaiduCloudPickerDialog(
                             onDismiss = { baiduPickerOpen = false },
-                            onImport = { files ->
+                            onImport = { request ->
                                 baiduPickerOpen = false
-                                viewModel.addBaiduVideos(files)
+                                viewModel.addBaiduImport(request)
                             }
                         )
                     }
@@ -209,6 +215,19 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         incomingVideoUri = extractVideoUri(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
     }
 
     private fun extractVideoUri(intent: Intent?): Uri? {

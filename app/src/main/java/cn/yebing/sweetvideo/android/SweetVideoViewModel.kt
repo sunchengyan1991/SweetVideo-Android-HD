@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduSessionStore
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class DisplayMode { GRID, LIST }
 enum class SortMode { ADDED, NAME, DURATION, RECENT }
@@ -52,6 +55,7 @@ data class SweetVideoUiState(
     val multiSelectMode: Boolean = false,
     val selectedVideoUris: Set<String> = emptySet(),
     val offlineCacheStatuses: Map<String, OfflineCacheStatus> = emptyMap(),
+    val cacheConcurrency: Int = 3,
     val notice: String? = null
 ) {
     val selectedFolderName: String
@@ -103,13 +107,13 @@ data class SweetVideoUiState(
             if (search.isNotBlank()) {
                 result = result.filter { it.title.contains(search, ignoreCase = true) }
             }
-            val comparator = when (sortMode) {
-                SortMode.ADDED -> compareBy<VideoItem> { videos.indexOf(it) }
-                SortMode.NAME -> compareBy { it.title.lowercase() }
-                SortMode.DURATION -> compareBy { it.durationMs }
-                SortMode.RECENT -> compareBy { it.lastPlayedAt }
+            val filtered = result.toList()
+            val sorted = when (sortMode) {
+                SortMode.ADDED -> filtered
+                SortMode.NAME -> filtered.sortedBy { it.title.lowercase() }
+                SortMode.DURATION -> filtered.sortedBy { it.durationMs }
+                SortMode.RECENT -> filtered.sortedBy { it.lastPlayedAt }
             }
-            val sorted = result.sortedWith(comparator).toList()
             return if (ascending) sorted else sorted.reversed()
         }
 
@@ -124,7 +128,9 @@ data class SweetVideoUiState(
 
     private fun sortFolders(values: List<LibraryFolder>): List<LibraryFolder> {
         val sorted = when (folderSortMode) {
-            FolderSortMode.ADDED -> values.sortedBy { it.createdAt }
+            FolderSortMode.ADDED -> values.sortedWith(
+                compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
+            )
             FolderSortMode.NAME -> values.sortedBy { it.name.lowercase() }
             FolderSortMode.COUNT -> values.sortedBy { videoCount(it.id) }
         }
@@ -147,11 +153,19 @@ data class SweetVideoUiState(
 class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = VideoRepository(application)
     private val baiduClient = BaiduNetdiskClient(BaiduSessionStore(application))
-    private val offlineCacheManager = OfflineCacheManager(application)
+    private val offlineCacheManager = OfflineCacheManager(
+        context = application,
+        resolveDownloadUrl = baiduClient::resolvePlaybackUrl
+    )
     private val settings =
         application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
+    private val folderReorderMutex = Mutex()
     private val _uiState = MutableStateFlow(
         SweetVideoUiState(
+            selectedFolderId = settings.getString(
+                KEY_LAST_SELECTED_FOLDER,
+                HOME_FOLDER_ID
+            ) ?: HOME_FOLDER_ID,
             displayMode = if (settings.getBoolean("list_mode", false)) {
                 DisplayMode.LIST
             } else {
@@ -183,6 +197,11 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { it.copy(offlineCacheStatuses = statuses) }
             }
         }
+        viewModelScope.launch {
+            offlineCacheManager.maxConcurrentDownloads.collectLatest { concurrency ->
+                _uiState.update { it.copy(cacheConcurrency = concurrency) }
+            }
+        }
         refresh()
     }
 
@@ -190,10 +209,17 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val preview = repository.loadLibraryPreview()
+            val previewFolderId = validSelectedFolderId(
+                requested = _uiState.value.selectedFolderId,
+                folders = preview.folders,
+                showHomeFolder = _uiState.value.showHomeFolder
+            )
+            settings.edit().putString(KEY_LAST_SELECTED_FOLDER, previewFolderId).apply()
             _uiState.update {
                 it.copy(
                     videos = preview.videos,
                     folders = preview.folders,
+                    selectedFolderId = previewFolderId,
                     isLoading = false
                 )
             }
@@ -202,9 +228,18 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             val currentUris = _uiState.value.videos.map(VideoItem::uri)
             if (library != preview && currentUris == previewUris) {
                 _uiState.update {
+                    val selectedFolderId = validSelectedFolderId(
+                        requested = it.selectedFolderId,
+                        folders = library.folders,
+                        showHomeFolder = it.showHomeFolder
+                    )
+                    settings.edit()
+                        .putString(KEY_LAST_SELECTED_FOLDER, selectedFolderId)
+                        .apply()
                     it.copy(
                         videos = library.videos,
                         folders = library.folders,
+                        selectedFolderId = selectedFolderId,
                         isLoading = false
                     )
                 }
@@ -251,6 +286,34 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     "已从百度网盘添加 ${result.importedCount} 个视频"
                 result.reassignedCount > 0 ->
                     "已将 ${result.reassignedCount} 个网盘视频移动到当前文件夹"
+                else -> "所选网盘视频已在播放列表中"
+            }
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos,
+                    folders = result.library.folders,
+                    isLoading = false,
+                    section = HomeSection.LIBRARY,
+                    notice = message
+                )
+            }
+        }
+    }
+
+    fun addBaiduImport(request: BaiduImportRequest) {
+        if (request.files.isEmpty()) return
+        viewModelScope.launch {
+            val target = _uiState.value.selectedFolderId
+            _uiState.update { it.copy(isLoading = true) }
+            val result = repository.addBaiduImport(request, target)
+            val directoryCount = request.directoryRoots.distinct().size
+            val message = when {
+                result.importedCount > 0 && directoryCount > 0 ->
+                    "已递归导入 ${result.importedCount} 个网盘视频，并保留目录结构"
+                result.importedCount > 0 ->
+                    "已从百度网盘添加 ${result.importedCount} 个视频"
+                result.reassignedCount > 0 ->
+                    "已更新 ${result.reassignedCount} 个网盘视频所在文件夹"
                 else -> "所选网盘视频已在播放列表中"
             }
             _uiState.update {
@@ -497,19 +560,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             var skipped = 0
             var failed = 0
             videos.forEach { video ->
-                val fileId = video.remoteFileId
-                if (fileId == null) {
-                    failed++
-                    return@forEach
-                }
-                runCatching {
-                    val url = baiduClient.resolvePlaybackUrl(fileId)
-                    offlineCacheManager.enqueue(video, url)
-                }.onSuccess { added ->
+                runCatching { offlineCacheManager.enqueue(video) }.onSuccess { added ->
                     if (added) queued++ else skipped++
-                }.onFailure {
-                    failed++
-                }
+                }.onFailure { failed++ }
             }
             val message = buildString {
                 if (queued > 0) append("已加入 $queued 个离线缓存任务")
@@ -533,6 +586,34 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun cancelOfflineCaches(uris: Collection<String>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val cancelled = offlineCacheManager.cancelAll(uris)
+            _uiState.update {
+                it.copy(
+                    notice = if (cancelled > 0) {
+                        "已取消 $cancelled 个缓存任务"
+                    } else {
+                        "所选缓存任务已结束"
+                    }
+                )
+            }
+        }
+    }
+
+    fun setCacheConcurrency(value: Int) {
+        viewModelScope.launch {
+            runCatching { offlineCacheManager.setMaxConcurrentDownloads(value) }
+                .onSuccess {
+                    _uiState.update { it.copy(notice = "缓存并发数已设为 $value") }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(notice = "无法更新缓存并发数") }
+                }
+        }
+    }
+
     fun removeOfflineCache(uri: String) {
         viewModelScope.launch {
             offlineCacheManager.removeCached(uri)
@@ -543,9 +624,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     fun removeOfflineCaches(uris: Collection<String>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            uris.distinct().forEach { offlineCacheManager.removeCached(it) }
+            val removed = offlineCacheManager.removeCachedFiles(uris)
             _uiState.update {
-                it.copy(notice = "已删除 ${uris.distinct().size} 个本地缓存，播放列表未受影响")
+                it.copy(notice = "已删除 $removed 个本地缓存，播放列表未受影响")
             }
         }
     }
@@ -574,13 +655,16 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateSearch(value: String) = _uiState.update { it.copy(search = value) }
 
-    fun selectFolder(folderId: String) = _uiState.update {
-        it.copy(
-            selectedFolderId = folderId,
-            section = HomeSection.LIBRARY,
-            multiSelectMode = false,
-            selectedVideoUris = emptySet()
-        )
+    fun selectFolder(folderId: String) {
+        settings.edit().putString(KEY_LAST_SELECTED_FOLDER, folderId).apply()
+        _uiState.update {
+            it.copy(
+                selectedFolderId = folderId,
+                section = HomeSection.LIBRARY,
+                multiSelectMode = false,
+                selectedVideoUris = emptySet()
+            )
+        }
     }
 
     fun selectSection(section: HomeSection) = _uiState.update {
@@ -617,6 +701,43 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun reorderFolder(folderId: String, direction: Int) {
+        if (direction == 0) return
+        viewModelScope.launch {
+            folderReorderMutex.withLock {
+                val state = _uiState.value
+                val current = state.folders.firstOrNull { it.id == folderId }
+                    ?: return@withLock
+                fun normalizedParent(value: String?): String? =
+                    value?.takeUnless { it == HOME_FOLDER_ID }
+                val siblings = state.folders
+                    .filter {
+                        normalizedParent(it.parentId) == normalizedParent(current.parentId)
+                    }
+                    .sortedWith(
+                        compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
+                    )
+                val currentIndex = siblings.indexOfFirst { it.id == folderId }
+                if (currentIndex < 0) return@withLock
+                val targetIndex = (currentIndex + direction).coerceIn(siblings.indices)
+                if (targetIndex == currentIndex) return@withLock
+                settings.edit()
+                    .putString("folder_sort_mode", FolderSortMode.ADDED.name)
+                    .putBoolean("folder_sort_ascending", true)
+                    .apply()
+                val library = repository.reorderFolder(folderId, targetIndex)
+                _uiState.update {
+                    it.copy(
+                        videos = library.videos,
+                        folders = library.folders,
+                        folderSortMode = FolderSortMode.ADDED,
+                        folderAscending = true
+                    )
+                }
+            }
+        }
+    }
+
     fun setDarkTheme(dark: Boolean?) {
         if (dark == null) settings.edit().remove("dark_theme").apply()
         else settings.edit().putBoolean("dark_theme", dark).apply()
@@ -641,7 +762,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 ?.id
                 ?: state.folders.firstOrNull()?.id
                 ?: HOME_FOLDER_ID
-            state.copy(
+            val updated = state.copy(
                 showHomeFolder = enabled,
                 selectedFolderId = if (!enabled && state.selectedFolderId == HOME_FOLDER_ID) {
                     fallbackFolderId
@@ -649,7 +770,25 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     state.selectedFolderId
                 }
             )
+            settings.edit()
+                .putString(KEY_LAST_SELECTED_FOLDER, updated.selectedFolderId)
+                .apply()
+            updated
         }
+    }
+
+    private fun validSelectedFolderId(
+        requested: String,
+        folders: List<LibraryFolder>,
+        showHomeFolder: Boolean
+    ): String {
+        if (requested == HOME_FOLDER_ID && showHomeFolder) return HOME_FOLDER_ID
+        if (folders.any { it.id == requested }) return requested
+        return folders
+            .firstOrNull { it.parentId == null || it.parentId == HOME_FOLDER_ID }
+            ?.id
+            ?: folders.firstOrNull()?.id
+            ?: HOME_FOLDER_ID
     }
 
     fun play(video: VideoItem) {
@@ -741,5 +880,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 }
             )
         }
+    }
+
+    private companion object {
+        const val KEY_LAST_SELECTED_FOLDER = "last_selected_folder_id"
     }
 }

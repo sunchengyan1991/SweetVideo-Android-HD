@@ -10,5 +10,6 @@ data class LibraryFolder(
     val name: String,
     val parentId: String? = null,
     val sourceUri: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val sortOrder: Long = createdAt
 )

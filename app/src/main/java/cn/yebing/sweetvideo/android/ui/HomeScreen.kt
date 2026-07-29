@@ -9,6 +9,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
@@ -55,6 +57,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -64,6 +68,8 @@ import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
@@ -108,12 +114,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -129,6 +137,7 @@ import cn.yebing.sweetvideo.android.HomeSection
 import cn.yebing.sweetvideo.android.R
 import cn.yebing.sweetvideo.android.SortMode
 import cn.yebing.sweetvideo.android.SweetVideoUiState
+import cn.yebing.sweetvideo.android.data.OfflineCacheManager
 import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
@@ -138,6 +147,7 @@ import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.ui.theme.SweetTag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.net.HttpURLConnection
 import java.net.URL
@@ -153,6 +163,7 @@ fun HomeScreen(
     onDisplayModeChange: (DisplayMode) -> Unit,
     onSort: (SortMode) -> Unit,
     onFolderSort: (FolderSortMode) -> Unit,
+    onReorderFolder: (String, Int) -> Unit,
     onPlay: (VideoItem) -> Unit,
     onRemove: (String) -> Unit,
     onPickVideos: () -> Unit,
@@ -176,6 +187,7 @@ fun HomeScreen(
     onCacheSelectedVideos: () -> Unit,
     onCacheVideo: (String) -> Unit,
     onCancelOfflineCache: (String) -> Unit,
+    onCancelOfflineCaches: (Collection<String>) -> Unit,
     onRemoveOfflineCache: (String) -> Unit,
     onMoveOfflineCaches: (Collection<String>) -> Unit,
     onRemoveOfflineCaches: (Collection<String>) -> Unit,
@@ -187,11 +199,12 @@ fun HomeScreen(
     onThemeChange: (Boolean?) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
     onGestureControlChange: (Boolean) -> Unit,
-    onShowHomeFolderChange: (Boolean) -> Unit
+    onShowHomeFolderChange: (Boolean) -> Unit,
+    onCacheConcurrencyChange: (Int) -> Unit
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val tablet = maxWidth >= 720.dp
-        val compactLandscape = tablet && maxWidth > maxHeight
+        val permanentSidebar = maxWidth >= 720.dp && maxWidth > maxHeight
+        val compactLandscape = permanentSidebar
         var drawerOpen by remember { mutableStateOf(false) }
         var createFolderOpen by remember { mutableStateOf(false) }
         var importOptionsOpen by remember { mutableStateOf(false) }
@@ -234,7 +247,7 @@ fun HomeScreen(
             Modifier.fillMaxSize()
                 .blur(backgroundBlur)
         ) {
-            if (tablet) {
+            if (permanentSidebar) {
                 SweetSideBar(
                     state = state,
                     modifier = Modifier.width(280.dp).fillMaxHeight(),
@@ -250,7 +263,7 @@ fun HomeScreen(
             }
             MainPane(
                 state = state,
-                showMenu = !tablet,
+                showMenu = !permanentSidebar,
                 onOpenMenu = { drawerOpen = true },
                 onSearchChange = onSearchChange,
                 onSelectFolder = onSelectFolder,
@@ -274,6 +287,8 @@ fun HomeScreen(
                 onKeepScreenOnChange = onKeepScreenOnChange,
                 onGestureControlChange = onGestureControlChange,
                 onShowHomeFolderChange = onShowHomeFolderChange,
+                onCacheConcurrencyChange = onCacheConcurrencyChange,
+                onCancelOfflineCaches = onCancelOfflineCaches,
                 onMoveOfflineCaches = onMoveOfflineCaches,
                 onRemoveOfflineCaches = onRemoveOfflineCaches,
                 compactLandscape = compactLandscape,
@@ -281,7 +296,7 @@ fun HomeScreen(
             )
         }
 
-        if (!tablet) {
+        if (!permanentSidebar) {
             AnimatedVisibility(
                 visible = drawerOpen,
                 enter = fadeIn(tween(180)),
@@ -376,9 +391,29 @@ fun HomeScreen(
         }
 
         folderForActions?.let { folder ->
+            val normalizedParent = folder.parentId?.takeUnless { it == HOME_FOLDER_ID }
+            val siblings = state.folders
+                .filter {
+                    it.parentId?.takeUnless { parentId -> parentId == HOME_FOLDER_ID } ==
+                        normalizedParent
+                }
+                .sortedWith(
+                    compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
+                )
+            val folderIndex = siblings.indexOfFirst { it.id == folder.id }
             FolderActionSheet(
                 folder = folder,
+                canMoveUp = folderIndex > 0,
+                canMoveDown = folderIndex in 0 until siblings.lastIndex,
                 onDismiss = { folderForActions = null },
+                onMoveUp = {
+                    folderForActions = null
+                    onReorderFolder(folder.id, -1)
+                },
+                onMoveDown = {
+                    folderForActions = null
+                    onReorderFolder(folder.id, 1)
+                },
                 onRename = {
                     folderForActions = null
                     renameFolderTarget = folder
@@ -645,37 +680,37 @@ private fun ImportOptionsSheet(
                 Icons.Rounded.VideoLibrary,
                 "批量选择视频",
                 "系统文件选择器支持一次选择多个视频",
-                onPickVideos
+                onClick = onPickVideos
             )
             SheetAction(
                 Icons.Rounded.Download,
                 "从下载目录批量选择",
                 "直接定位到 Download 下载目录",
-                onPickDownloads
+                onClick = onPickDownloads
             )
             SheetAction(
                 Icons.Rounded.PhotoLibrary,
                 "从系统视频库导入",
                 "按相册与日期快速查找，可多选",
-                onPickVideoLibrary
+                onClick = onPickVideoLibrary
             )
             SheetAction(
                 Icons.Rounded.MusicNote,
                 "导入音频",
                 "选择本地音频加入播放列表",
-                onPickAudio
+                onClick = onPickAudio
             )
             SheetAction(
                 Icons.Rounded.FolderOpen,
                 "导入整个文件夹",
                 "递归扫描文件夹并保留目录结构",
-                onPickFolder
+                onClick = onPickFolder
             )
             SheetAction(
                 Icons.Rounded.Cloud,
                 "从百度网盘添加",
                 "无需下载，添加后可在播放器内直接观看并续播",
-                onPickBaiduNetdisk
+                onClick = onPickBaiduNetdisk
             )
             Spacer(Modifier.height(20.dp))
         }
@@ -685,16 +720,45 @@ private fun ImportOptionsSheet(
 @Composable
 private fun FolderActionSheet(
     folder: LibraryFolder,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
     onDismiss: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
     onRename: () -> Unit,
     onMove: () -> Unit,
     onDelete: () -> Unit
 ) {
     GlassDialog(onDismissRequest = onDismiss, compact = true) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            SheetAction(Icons.Rounded.Edit, "重命名", null, onRename)
-            SheetAction(Icons.AutoMirrored.Rounded.DriveFileMove, "移动文件夹", null, onMove)
-            SheetAction(Icons.Rounded.Delete, "删除", "设备中的源视频不会被删除", onDelete)
+            SheetTitle(folder.name)
+            SheetAction(
+                Icons.Rounded.ArrowUpward,
+                "向上移动",
+                "调整当前层级中的文件夹顺序",
+                enabled = canMoveUp,
+                onClick = onMoveUp
+            )
+            SheetAction(
+                Icons.Rounded.ArrowDownward,
+                "向下移动",
+                "调整当前层级中的文件夹顺序",
+                enabled = canMoveDown,
+                onClick = onMoveDown
+            )
+            SheetAction(Icons.Rounded.Edit, "重命名", null, onClick = onRename)
+            SheetAction(
+                Icons.AutoMirrored.Rounded.DriveFileMove,
+                "移动文件夹",
+                null,
+                onClick = onMove
+            )
+            SheetAction(
+                Icons.Rounded.Delete,
+                "删除",
+                "设备中的源视频不会被删除",
+                onClick = onDelete
+            )
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -733,7 +797,7 @@ private fun VideoActionSheet(
                 Icons.AutoMirrored.Rounded.OpenInNew,
                 "使用其他播放器",
                 null,
-                { dismissThen(onExternalPlayer) }
+                onClick = { dismissThen(onExternalPlayer) }
             )
         }
         SheetAction(Icons.Rounded.Info, "详情", null) { dismissThen(onDetails) }
@@ -770,7 +834,7 @@ private fun VideoActionSheet(
             Icons.Rounded.Subtitles,
             if (video.subtitleUri == null) "导入字幕" else "更换字幕",
             null,
-            { dismissThen(onSubtitle) }
+            onClick = { dismissThen(onSubtitle) }
         )
         if (video.subtitleUri != null) {
             SheetAction(Icons.Rounded.Close, "移除字幕", null) {
@@ -844,12 +908,14 @@ private fun SheetAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String?,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth()
-            .combinedClickable(onClick = onClick)
+            .combinedClickable(enabled = enabled, onClick = onClick)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.38f }
             .padding(horizontal = 20.dp, vertical = 10.dp)
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(25.dp))
@@ -1240,7 +1306,7 @@ private fun SweetSideBar(
                                         text = {
                                             Text(
                                                 when (mode) {
-                                                    FolderSortMode.ADDED -> "按创建时间"
+                                                    FolderSortMode.ADDED -> "手动排序"
                                                     FolderSortMode.NAME -> "按名称"
                                                     FolderSortMode.COUNT -> "按视频数量"
                                                 }
@@ -1393,6 +1459,8 @@ private fun MainPane(
     onKeepScreenOnChange: (Boolean) -> Unit,
     onGestureControlChange: (Boolean) -> Unit,
     onShowHomeFolderChange: (Boolean) -> Unit,
+    onCacheConcurrencyChange: (Int) -> Unit,
+    onCancelOfflineCaches: (Collection<String>) -> Unit,
     onMoveOfflineCaches: (Collection<String>) -> Unit,
     onRemoveOfflineCaches: (Collection<String>) -> Unit,
     compactLandscape: Boolean,
@@ -1433,6 +1501,7 @@ private fun MainPane(
                 HomeSection.LIBRARY, HomeSection.RECENT -> {
                     val headerHeight = if (section == HomeSection.LIBRARY) 96.dp else 56.dp
                     val selectionHeight = if (state.multiSelectMode) 68.dp else 0.dp
+                    var headerVisible by remember(section) { mutableStateOf(true) }
                     Box(Modifier.fillMaxSize()) {
                         LibraryContent(
                             state = state,
@@ -1442,26 +1511,41 @@ private fun MainPane(
                             onToggleVideoSelection = onToggleVideoSelection,
                             onPickVideos = onOpenImport,
                             onPickFolder = onPickFolder,
-                            onNewFolder = onNewFolder
+                            onNewFolder = onNewFolder,
+                            onScrollDirection = { scrollingDown ->
+                                headerVisible = !scrollingDown
+                            }
                         )
                         Column(
                             Modifier.fillMaxWidth()
                                 .align(Alignment.TopCenter)
                                 .zIndex(2f)
                         ) {
-                            SweetToolbar(
-                                state = state,
-                                showMenu = showMenu,
-                                onOpenMenu = onOpenMenu,
-                                onSearchChange = onSearchChange,
-                                onSort = onSort
-                            )
-                            if (section == HomeSection.LIBRARY) {
-                                FolderTabs(
-                                    state = state,
-                                    onSelectFolder = onSelectFolder,
-                                    onFolderLongPress = onFolderLongPress
-                                )
+                            AnimatedVisibility(
+                                visible = headerVisible ||
+                                    state.multiSelectMode ||
+                                    state.visibleVideos.isEmpty(),
+                                enter = fadeIn(tween(150)) +
+                                    slideInVertically(tween(200)) { -it },
+                                exit = fadeOut(tween(120)) +
+                                    slideOutVertically(tween(180)) { -it }
+                            ) {
+                                Column {
+                                    SweetToolbar(
+                                        state = state,
+                                        showMenu = showMenu,
+                                        onOpenMenu = onOpenMenu,
+                                        onSearchChange = onSearchChange,
+                                        onSort = onSort
+                                    )
+                                    if (section == HomeSection.LIBRARY) {
+                                        FolderTabs(
+                                            state = state,
+                                            onSelectFolder = onSelectFolder,
+                                            onFolderLongPress = onFolderLongPress
+                                        )
+                                    }
+                                }
                             }
                             AnimatedVisibility(
                                 visible = state.multiSelectMode,
@@ -1495,14 +1579,18 @@ private fun MainPane(
                     gestureControl = state.gestureControl,
                     onGestureControlChange = onGestureControlChange,
                     showHomeFolder = state.showHomeFolder,
-                    onShowHomeFolderChange = onShowHomeFolderChange
+                    onShowHomeFolderChange = onShowHomeFolderChange,
+                    cacheConcurrency = state.cacheConcurrency,
+                    onCacheConcurrencyChange = onCacheConcurrencyChange
                 )
                 HomeSection.CACHE_FILES -> CacheFilesContent(
                     state = state,
                     onBack = { onSelectSection(HomeSection.SETTINGS) },
                     onPlay = onPlay,
                     onMove = onMoveOfflineCaches,
-                    onRemove = onRemoveOfflineCaches
+                    onRemove = onRemoveOfflineCaches,
+                    onCancel = onCancelOfflineCaches,
+                    onCacheConcurrencyChange = onCacheConcurrencyChange
                 )
                 HomeSection.ABOUT -> AboutContent(
                     showBack = showMenu,
@@ -1548,12 +1636,16 @@ private fun FolderTabs(
                 color = backgroundColor,
                 contentColor = foregroundColor,
                 shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.combinedClickable(
-                    onClick = { onSelectFolder(folder.id) },
-                    onLongClick = if (folder.id == HOME_FOLDER_ID) null else {
-                        { onFolderLongPress(folder) }
-                    }
-                )
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .combinedClickable(
+                        onClick = { onSelectFolder(folder.id) },
+                        onLongClick = if (folder.id == HOME_FOLDER_ID) {
+                            null
+                        } else {
+                            { onFolderLongPress(folder) }
+                        }
+                    )
             ) {
                 Text(
                     folder.name,
@@ -1733,10 +1825,45 @@ private fun LibraryContent(
     onToggleVideoSelection: (String) -> Unit,
     onPickVideos: () -> Unit,
     onPickFolder: () -> Unit,
-    onNewFolder: () -> Unit
+    onNewFolder: () -> Unit,
+    onScrollDirection: (Boolean) -> Unit
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val twoColumnLandscape = maxWidth >= 480.dp && maxWidth > maxHeight
+        val gridState = rememberLazyGridState()
+        val listState = rememberLazyListState()
+        LaunchedEffect(state.displayMode) {
+            var previousIndex = if (state.displayMode == DisplayMode.GRID) {
+                gridState.firstVisibleItemIndex
+            } else {
+                listState.firstVisibleItemIndex
+            }
+            var previousOffset = if (state.displayMode == DisplayMode.GRID) {
+                gridState.firstVisibleItemScrollOffset
+            } else {
+                listState.firstVisibleItemScrollOffset
+            }
+            snapshotFlow {
+                if (state.displayMode == DisplayMode.GRID) {
+                    gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                } else {
+                    listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                }
+            }.collect { (index, offset) ->
+                if (index == 0 && offset < 24) {
+                    onScrollDirection(false)
+                } else {
+                    val scrollingDown = index > previousIndex ||
+                        (index == previousIndex && offset > previousOffset + 8)
+                    val scrollingUp = index < previousIndex ||
+                        (index == previousIndex && offset < previousOffset - 8)
+                    if (scrollingDown) onScrollDirection(true)
+                    if (scrollingUp) onScrollDirection(false)
+                }
+                previousIndex = index
+                previousOffset = offset
+            }
+        }
         when {
             state.isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
@@ -1749,6 +1876,7 @@ private fun LibraryContent(
                 onNewFolder = onNewFolder
             )
             state.displayMode == DisplayMode.GRID -> LazyVerticalGrid(
+                state = gridState,
                 columns = if (twoColumnLandscape) GridCells.Fixed(2) else GridCells.Fixed(1),
                 contentPadding = PaddingValues(
                     start = 10.dp,
@@ -1774,6 +1902,7 @@ private fun LibraryContent(
                 }
             }
             else -> LazyColumn(
+                state = listState,
                 contentPadding = PaddingValues(
                     start = 10.dp,
                     top = contentTopPadding,
@@ -2100,8 +2229,15 @@ private fun videoExtension(video: VideoItem): String {
 @Composable
 private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    var thumbnail by remember(video.uri, video.thumbnailUrl) { mutableStateOf<Bitmap?>(null) }
+    val cacheKey = "${video.uri}|${video.thumbnailUrl.orEmpty()}"
+    var thumbnail by remember(cacheKey) {
+        mutableStateOf(ThumbnailMemoryCache.get(cacheKey))
+    }
     LaunchedEffect(video.uri, video.thumbnailUrl) {
+        ThumbnailMemoryCache.get(cacheKey)?.let {
+            thumbnail = it
+            return@LaunchedEffect
+        }
         thumbnail = withContext(Dispatchers.IO) {
             video.thumbnailUrl?.let { value ->
                 runCatching {
@@ -2110,7 +2246,19 @@ private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
                         connection.connectTimeout = 10_000
                         connection.readTimeout = 15_000
                         connection.setRequestProperty("User-Agent", "pan.baidu.com")
-                        BitmapFactory.decodeStream(connection.inputStream)
+                        val bytes = connection.inputStream.use {
+                            val output = ByteArrayOutputStream()
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var remaining = MAX_THUMBNAIL_DOWNLOAD_BYTES
+                            while (remaining > 0) {
+                                val count = it.read(buffer, 0, minOf(buffer.size, remaining))
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                remaining -= count
+                            }
+                            output.toByteArray()
+                        }
+                        decodeSampledBitmap(bytes, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
                     } finally {
                         connection.disconnect()
                     }
@@ -2119,13 +2267,26 @@ private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, Uri.parse(video.uri))
-                retriever.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        1_000_000,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        THUMBNAIL_WIDTH,
+                        THUMBNAIL_HEIGHT
+                    )
+                } else {
+                    retriever.getFrameAtTime(
+                        1_000_000,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )?.scaledToFit(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+                }
             } catch (_: Exception) {
                 null
             } finally {
                 runCatching { retriever.release() }
             }
         }
+        thumbnail?.let { ThumbnailMemoryCache.put(cacheKey, it) }
     }
     Box(
         modifier = modifier.clip(RoundedCornerShape(12.dp))
@@ -2150,6 +2311,52 @@ private fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier) {
     }
 }
 
+private object ThumbnailMemoryCache : LruCache<String, Bitmap>(24 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int =
+        (value.allocationByteCount / 1024).coerceAtLeast(1)
+}
+
+private const val THUMBNAIL_WIDTH = 640
+private const val THUMBNAIL_HEIGHT = 360
+private const val MAX_THUMBNAIL_DOWNLOAD_BYTES = 5 * 1024 * 1024
+
+private fun decodeSampledBitmap(bytes: ByteArray, targetWidth: Int, targetHeight: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (
+        bounds.outWidth / (sample * 2) >= targetWidth &&
+        bounds.outHeight / (sample * 2) >= targetHeight
+    ) {
+        sample *= 2
+    }
+    return BitmapFactory.decodeByteArray(
+        bytes,
+        0,
+        bytes.size,
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+    )?.scaledToFit(targetWidth, targetHeight)
+}
+
+private fun Bitmap.scaledToFit(targetWidth: Int, targetHeight: Int): Bitmap {
+    if (width <= targetWidth && height <= targetHeight) return this
+    val scale = minOf(
+        targetWidth.toFloat() / width.toFloat(),
+        targetHeight.toFloat() / height.toFloat()
+    )
+    val scaled = Bitmap.createScaledBitmap(
+        this,
+        (width * scale).toInt().coerceAtLeast(1),
+        (height * scale).toInt().coerceAtLeast(1),
+        true
+    )
+    if (scaled !== this) recycle()
+    return scaled
+}
+
 @Composable
 private fun SettingsContent(
     showBack: Boolean,
@@ -2164,8 +2371,11 @@ private fun SettingsContent(
     gestureControl: Boolean,
     onGestureControlChange: (Boolean) -> Unit,
     showHomeFolder: Boolean,
-    onShowHomeFolderChange: (Boolean) -> Unit
+    onShowHomeFolderChange: (Boolean) -> Unit,
+    cacheConcurrency: Int,
+    onCacheConcurrencyChange: (Int) -> Unit
 ) {
+    var concurrencyMenuOpen by remember { mutableStateOf(false) }
     LazyColumn(
         contentPadding = PaddingValues(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -2265,9 +2475,47 @@ private fun SettingsContent(
                 SettingsAction(
                     icon = Icons.Rounded.Download,
                     title = "缓存文件",
-                    subtitle = "查看、批量删除或移动已完成的离线缓存",
+                    subtitle = "查看已完成和缓存中任务，支持批量管理",
                     onClick = onOpenCacheFiles
                 )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("同时缓存任务数", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "其余任务保留在应用队列中，按顺序开始",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Box {
+                        TextButton(onClick = { concurrencyMenuOpen = true }) {
+                            Text("$cacheConcurrency 个")
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = concurrencyMenuOpen,
+                            onDismissRequest = { concurrencyMenuOpen = false }
+                        ) {
+                            OfflineCacheManager.ALLOWED_CONCURRENCY.forEach { value ->
+                                DropdownMenuItem(
+                                    text = { Text("$value 个") },
+                                    onClick = {
+                                        concurrencyMenuOpen = false
+                                        onCacheConcurrencyChange(value)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         item {
@@ -2301,29 +2549,41 @@ private fun SettingsContent(
     }
 }
 
+private enum class CacheFilesTab { COMPLETED, ACTIVE }
+
 @Composable
 private fun CacheFilesContent(
     state: SweetVideoUiState,
     onBack: () -> Unit,
     onPlay: (VideoItem) -> Unit,
     onMove: (Collection<String>) -> Unit,
-    onRemove: (Collection<String>) -> Unit
+    onRemove: (Collection<String>) -> Unit,
+    onCancel: (Collection<String>) -> Unit,
+    onCacheConcurrencyChange: (Int) -> Unit
 ) {
     val cachedVideos = state.videos.filter { video ->
         state.offlineCacheStatuses[video.uri]?.state == OfflineCacheState.CACHED
     }
-    val cachedUris = cachedVideos.mapTo(mutableSetOf()) { it.uri }
+    val activeVideos = state.videos.filter { video ->
+        state.offlineCacheStatuses[video.uri]?.state?.let {
+            it != OfflineCacheState.CACHED
+        } == true
+    }
+    var tab by remember { mutableStateOf(CacheFilesTab.COMPLETED) }
+    val visibleVideos = if (tab == CacheFilesTab.COMPLETED) cachedVideos else activeVideos
+    val visibleUris = visibleVideos.mapTo(mutableSetOf()) { it.uri }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var concurrencyMenuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(cachedUris) {
-        selectedUris = selectedUris.intersect(cachedUris)
+    LaunchedEffect(visibleUris, tab) {
+        selectedUris = selectedUris.intersect(visibleUris)
     }
 
     Column(Modifier.fillMaxSize()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)
         ) {
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回设置")
@@ -2331,17 +2591,75 @@ private fun CacheFilesContent(
             Column(Modifier.weight(1f)) {
                 Text("缓存文件", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "${cachedVideos.size} 个视频 · ${
-                        formatFileSize(
-                            cachedVideos.sumOf {
-                                state.offlineCacheStatuses[it.uri]?.downloadedBytes ?: 0L
-                            }
-                        )
-                    }",
+                    "${cachedVideos.size} 个已缓存 · ${activeVideos.size} 个任务",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
+            Box {
+                TextButton(onClick = { concurrencyMenuOpen = true }) {
+                    Text("并发 ${state.cacheConcurrency}")
+                }
+                DropdownMenu(
+                    expanded = concurrencyMenuOpen,
+                    onDismissRequest = { concurrencyMenuOpen = false }
+                ) {
+                    OfflineCacheManager.ALLOWED_CONCURRENCY.forEach { value ->
+                        DropdownMenuItem(
+                            text = { Text("$value 个同时缓存") },
+                            onClick = {
+                                concurrencyMenuOpen = false
+                                onCacheConcurrencyChange(value)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp)
+        ) {
+            if (tab == CacheFilesTab.COMPLETED) {
+                FilledTonalButton(onClick = {}, modifier = Modifier.weight(1f)) {
+                    Text("已缓存 ${cachedVideos.size}")
+                }
+            } else {
+                TextButton(
+                    onClick = {
+                        tab = CacheFilesTab.COMPLETED
+                        selectedUris = emptySet()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("已缓存 ${cachedVideos.size}") }
+            }
+            if (tab == CacheFilesTab.ACTIVE) {
+                FilledTonalButton(onClick = {}, modifier = Modifier.weight(1f)) {
+                    Text("缓存中 ${activeVideos.size}")
+                }
+            } else {
+                TextButton(
+                    onClick = {
+                        tab = CacheFilesTab.ACTIVE
+                        selectedUris = emptySet()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("缓存中 ${activeVideos.size}") }
+            }
+        }
+
+        if (tab == CacheFilesTab.COMPLETED && cachedVideos.isNotEmpty()) {
+            Text(
+                "${formatFileSize(
+                    cachedVideos.sumOf {
+                        state.offlineCacheStatuses[it.uri]?.downloadedBytes ?: 0L
+                    }
+                )} 已保存在设备",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+            )
         }
 
         AnimatedVisibility(
@@ -2365,28 +2683,42 @@ private fun CacheFilesContent(
                         modifier = Modifier.weight(1f).padding(start = 8.dp)
                     )
                     TextButton(onClick = {
-                        selectedUris = if (selectedUris.size == cachedUris.size) {
+                        selectedUris = if (selectedUris.size == visibleUris.size) {
                             emptySet()
                         } else {
-                            cachedUris
+                            visibleUris
                         }
                     }) {
                         Icon(Icons.Rounded.SelectAll, contentDescription = null)
                         Text(
-                            if (selectedUris.size == cachedUris.size) "取消全选" else "全选",
+                            if (selectedUris.size == visibleUris.size) "取消全选" else "全选",
                             modifier = Modifier.padding(start = 4.dp)
                         )
                     }
-                    TextButton(onClick = {
-                        onMove(selectedUris)
-                        selectedUris = emptySet()
-                    }) {
-                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
-                        Text("移动", modifier = Modifier.padding(start = 4.dp))
-                    }
-                    TextButton(onClick = { confirmDelete = true }) {
-                        Icon(Icons.Rounded.Delete, contentDescription = null)
-                        Text("删除", modifier = Modifier.padding(start = 4.dp))
+                    if (tab == CacheFilesTab.COMPLETED) {
+                        TextButton(onClick = {
+                            onMove(selectedUris)
+                            selectedUris = emptySet()
+                        }) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.DriveFileMove,
+                                contentDescription = null
+                            )
+                            Text("移动", modifier = Modifier.padding(start = 4.dp))
+                        }
+                        TextButton(onClick = { confirmDelete = true }) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null)
+                            Text("删除", modifier = Modifier.padding(start = 4.dp))
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            val targets = selectedUris
+                            selectedUris = emptySet()
+                            onCancel(targets)
+                        }) {
+                            Icon(Icons.Rounded.Close, contentDescription = null)
+                            Text("取消任务", modifier = Modifier.padding(start = 4.dp))
+                        }
                     }
                     IconButton(onClick = { selectedUris = emptySet() }) {
                         Icon(Icons.Rounded.Close, contentDescription = "退出多选")
@@ -2398,7 +2730,7 @@ private fun CacheFilesContent(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val twoColumns = maxWidth >= 720.dp && maxWidth > maxHeight
             when {
-                cachedVideos.isEmpty() -> Column(
+                visibleVideos.isEmpty() -> Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier.fillMaxSize().padding(28.dp)
@@ -2411,7 +2743,11 @@ private fun CacheFilesContent(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                Icons.Rounded.Download,
+                                if (tab == CacheFilesTab.COMPLETED) {
+                                    Icons.Rounded.Download
+                                } else {
+                                    Icons.Rounded.CheckCircle
+                                },
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(42.dp)
@@ -2419,13 +2755,21 @@ private fun CacheFilesContent(
                         }
                     }
                     Text(
-                        "还没有缓存完成的视频",
+                        if (tab == CacheFilesTab.COMPLETED) {
+                            "还没有缓存完成的视频"
+                        } else {
+                            "当前没有缓存任务"
+                        },
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(top = 20.dp)
                     )
                     Text(
-                        "在百度网盘视频的长按菜单中选择“离线缓存”",
+                        if (tab == CacheFilesTab.COMPLETED) {
+                            "在百度网盘视频的长按菜单中选择“离线缓存”"
+                        } else {
+                            "排队、下载、暂停和失败任务会显示在这里"
+                        },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 8.dp)
                     )
@@ -2442,11 +2786,13 @@ private fun CacheFilesContent(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(cachedVideos, key = { it.uri }) { video ->
+                    items(visibleVideos, key = { it.uri }) { video ->
                         DenseVideoItem(
                             video = video,
                             cacheStatus = state.offlineCacheStatuses[video.uri],
-                            onPlay = onPlay,
+                            onPlay = { selected ->
+                                if (tab == CacheFilesTab.COMPLETED) onPlay(selected)
+                            },
                             onLongPress = {
                                 selectedUris = selectedUris + video.uri
                             },
