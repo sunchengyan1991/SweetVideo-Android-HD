@@ -3,9 +3,10 @@
 > 快照日期：2026-07-30
 > 项目目录：/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> Git：agent/hierarchy-ui-polish，基于 main / 3247571；通过草稿 PR 发布，未直接改写 main
-> App：1.9.0-hd（versionCode 14）
-> 状态：原 12 项需求已在源码中实现并通过自动化验证；当前功能代码可构建，但文件夹视觉真机验收仍有问题，只能发布为待继续修复的源码分支，不能称为正式可发布版本。
+> Git：发布分支 `agent/hierarchy-ui-polish`，通过 PR #4 合并到 `main`
+> App：1.9.1-hd（versionCode 15）
+> 发布：GitHub Release `v1.9.1`，附件 `SweetVideo-HD-v1.9.1.apk`
+> 状态：手机端已验收通过；自动化构建、21 项单元测试、lint 和 APK 签名兼容性验证通过。平板将由用户更换设备后继续复测，尤其关注未缓存网盘视频拖动进度。
 
 ## 1. 项目目标
 
@@ -51,25 +52,23 @@ SweetVideo-Android/
 - 手机/平板横竖屏布局、竖屏状态栏悬浮、搜索框聚焦扩展、侧栏/弹窗毛玻璃、长按操作卡片进退场动画等已加入。
 - 文件夹自定义封面没有恢复；本地视频、网盘视频、播放进度和旧离线缓存索引继续兼容。
 
-最近一次自动化验证（2026-07-30）：
+最近一次完整自动化验证（2026-07-30）：
 
-- testDebugUnitTest + assembleDebug + lintDebug：成功。
-- 单元测试：15/15 通过。
-- lint：0 errors，14 warnings（11 项依赖版本提示、1 项横竖屏提示、2 项图标资源提示；本轮 UI 改动没有新增源码 error）。
-- APK：app/build/outputs/apk/debug/app-debug.apk
-- SHA-256：549ddb2d15ef8497f0e868ed0ad9ee9dced2664cd94118aa38751702b4c6a680
+- `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：成功，102 个任务完成。
+- 单元测试：21/21 通过，包括 6 项网盘拖动进度恢复测试。
+- lint：0 errors，14 warnings（依赖版本、横竖屏和图标资源提示；本轮改动没有新增源码 error）。
+- Debug APK：`outputs/SweetVideo-HD-v1.9.1.apk`
+- APK SHA-256：`7fbab7553c2fe76fdead9527798be2c9d3be132e66bd15257859d3dd0c8019eb`
+- APK 签名验证：v2 签名有效；SHA-256 指纹为 `33:E3:0A:01:1D:9F:80:FA:D3:40:AA:64:96:F2:E2:AC:BB:FD:11:95:69:AD:9B:31:11:FC:DC:6B:E6:9D:59:04`，与 v1.9.0 正式附件一致，可覆盖升级。
+- `app-release-unsigned.apk` 构建成功但没有签名，不能作为对外安装包；正式 Release 使用上述已签名 Debug APK。
 
-## 4. 正在开发的功能
+## 4. 本轮发布内容与验收边界
 
-当前仅做视觉和真机回归收尾，最新状态如下：
-
-1. 子文件夹卡片已从三层改为两层：只保留后层页签背板和前层内容袋，中间薄页已删除；比例为 1.48，背景使用预合成不透明色，内容与背景分层绘制。
-2. 两层方案已通过编译，但用户最新真机验收仍认为样式有问题；后层页签轮廓、前后层间距和整体观感需要后续继续修复，不能写成已解决。
-3. 文件夹与上方路径已增加少量间距。
-4. 浅色侧栏已改为不透明预合成的单层卡片，深色侧栏已显式指定主题前景色；仍需后续真机持续观察白块和文字对比度。
-5. 继续检查网盘清晰度标签、大列表滚动和动画在不同手机/平板上的实际效果。
-
-本轮用户已明确同意把当前源码和本交接文档发布到 GitHub；不设置新版本号、不创建 GitHub Release、不发布正式 APK。
+1. 文件夹卡片采用两层结构，已移除导致白色方块的覆盖层和设备相关硬件阴影；前层底部全宽贴合，页签、玻璃质感和圆角阴影继续由 Compose 绘制。
+2. 侧栏层级、父子文件夹导航、选中态、文件夹计数和清晰度标签已同步优化；`outputs/` 始终保持未跟踪，不进入源码提交。
+3. 未缓存网盘视频改为直接 HTTP 数据源，避免复用不完整缓存片段；新增待处理拖动目标、静默回零识别和恢复重试，覆盖拖动后回到 0 的场景。
+4. 手机端已由用户验收通过。平板旧设备此前仍出现未缓存网盘视频拖动后回到 0；最新修复已通过自动化测试，但尚待用户更换平板设备后完成真机回归。
+5. 本轮已获用户明确授权：更新版本为 1.9.1、合并到 GitHub `main`、创建正式 `v1.9.1` Release 并上传 APK。
 
 ## 5. 关键技术栈
 
@@ -85,7 +84,7 @@ SweetVideo-Android/
 本机已验证命令：
 
 ~~~bash
-JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Contents/Home ./gradlew clean testDebugUnitTest assembleDebug lintDebug
+JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Contents/Home ./gradlew clean testDebugUnitTest assembleDebug lintDebug assembleRelease
 ~~~
 
 构建时会提示 Android SDK Platform-Tools 许可未接受，但不影响当前 APK、单测和 lint 构建。
@@ -94,7 +93,7 @@ JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Con
 
 | 文件 | 作用 |
 | --- | --- |
-| app/build.gradle.kts | 版本 1.9.0-hd / versionCode 14、依赖和 BuildConfig 注入。 |
+| app/build.gradle.kts | 版本 1.9.1-hd / versionCode 15、依赖和 BuildConfig 注入。 |
 | MainActivity.kt | Activity、文件选择器、主页/播放器切换、系统栏。 |
 | SweetVideoViewModel.kt | 全局状态、层级文件夹、乐观更新、网盘元数据、缓存业务编排。 |
 | data/VideoRepository.kt | 本地/网盘视频、文件夹顺序、进度、快照及旧数据迁移。 |
@@ -106,32 +105,31 @@ JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Con
 | ui/BaiduCloudPicker.kt | 网盘登录、目录、多选、全选、递归扫描和取消。 |
 | ui/HomeScreen.kt | 首页、侧栏、搜索、文件夹层级、视频列表、设置和缓存页；当前约 3750 行，是 UI 收尾主入口。 |
 | ui/GlassDialog.kt | 普通弹窗、长按预览/操作卡片、玻璃样式和进退场动画。 |
-| ui/PlayerScreen.kt | Media3 播放、手势、续播、播放设置和直链重试。 |
+| ui/PlayerScreen.kt | Media3 播放、手势、续播、播放设置、网盘直连数据源和拖动回零恢复。 |
 | model/LibraryFolder.kt | parentId、sortOrder 和旧数据兼容。 |
 | model/VideoItem.kt | 本地/网盘统一模型、分辨率与清晰度标签。 |
-| app/src/test/java/ | 队列策略 3 项、UI 状态 7 项、清晰度 5 项。 |
+| app/src/test/java/ | 队列策略 3 项、UI 状态 7 项、清晰度 5 项、网盘拖动恢复 6 项。 |
 
 ## 7. 已知问题
 
-- 最新两层文件夹视觉已真机验收但仍有问题，后续必须继续修复；编译成功不等于视觉验收通过。
-- 侧栏白块和深色文字已有源码修复，但尚不能据此断言所有设备均已解决。
+- 手机端文件夹样式和整体功能已验收通过；平板文件夹视觉需要在用户的新设备上继续观察，不能仅凭自动化构建断言所有厂商设备一致。
+- 平板旧设备上，未缓存网盘视频拖动进度后仍曾回到 0。v1.9.1 已加入直连 HTTP、静默回零识别和恢复重试，但最新代码尚待新平板真机复测。
 - 当前环境没有可用 adb/模拟器；Platform-Tools 许可未接受，无法自动截图或设备回归。
 - 网盘清晰度依赖远程元数据探测；网络或接口不返回宽高时可能延迟或不显示，需要继续真机观察。
 - 大列表已优化，但仍应使用 100/500 个视频继续观察滚动帧率、缩略图解码和内存。
 - lint 有 14 个 warning（依赖版本、横竖屏提示和图标资源）；无 error。
-- 本发布分支纳入 10 个 Kotlin 改动、PROJECT_HANDOFF.md 和 2 个测试文件；outputs/ 保持未跟踪并排除在提交之外。
-- main / 3247571 已包含 v1.9.0 release 合并；当前 UI、层级、清晰度和交接文档改动通过 agent/hierarchy-ui-polish 发布，不直接改写 main。
-- 目前不是正式可发布状态。
+- `app-release-unsigned.apk` 未配置正式签名；GitHub Release 使用与 v1.9.0 同一 Debug 签名的可升级 APK。后续若引入正式 keystore，必须先规划签名迁移，不能直接替换导致现有用户无法升级。
+- `outputs/` 保持未跟踪并排除在源码提交之外。
 
 ## 8. 下一步要做什么
 
 1. 新会话先读取本文件，再检查 git status 和实际 diff，不要只看 README。
-2. 下一轮优先修复两层文件夹的真机视觉，不再假设当前页签曲线和层间距正确；修改前先基于最新真机截图确认 demo。
-3. 安装最新 app-debug.apk，分别在浅色/深色、竖屏/横屏验证：文件夹、路径间距、侧栏白块和深色文字。
+2. 用户更换平板后，优先安装 `SweetVideo-HD-v1.9.1.apk`，测试未缓存网盘视频：播放 30 秒后拖到中后段，连续拖动两次，确认不会回到 0，并观察直链刷新后的恢复位置。
+3. 在同一平板分别以浅色/深色、横屏/竖屏验证文件夹页签、左右底角、侧栏白块、文字对比度和点击区域。
 4. 回归多级文件夹导航、未选择子文件夹时隐藏视频、新建/移动速度、网盘蓝色清晰度标签和缓存后变黄色。
 5. 用大量视频和 60+ 缓存任务复测滚动、杀进程恢复、并发上限、取消、重试和完整出队。
-6. 修复真机反馈后再次运行完整构建、15 项单测和 lint；正式版本号、Release 和 APK 发布仍需用户另行明确同意。
-7. UI 稳定后再考虑拆分 HomeScreen.kt；不要在视觉收尾期间进行大范围无关重构。
+6. 若平板仍回到 0，采集设备型号、Android 版本、视频格式/大小和拖动目标时间，并增加 Media3 事件日志；不要再只调整 UI 进度条显示。
+7. 后续修改再次运行完整构建、21 项单测和 lint；UI 稳定后再考虑拆分 `HomeScreen.kt`，不要在真机收尾期间做无关重构。
 
 ## 9. 不能改动 / 需要注意的约束
 
@@ -146,6 +144,6 @@ JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Con
 - 不要恢复拖动文件夹排序；当前交互是长按文件夹后使用“向上移动/向下移动”。
 - 不删除或清空 outputs/、dist/、PROJECT_HANDOFF.md、local.properties 和其他现有用户文件。
 - 不执行 git reset --hard、checkout 丢改动、清理未跟踪文件等破坏性操作。
-- 本轮仅获准发布当前源码与 PROJECT_HANDOFF.md 到 GitHub；不提交 outputs/，不创建 Release、不修改 README、不发布正式 APK。
+- v1.9.1 已获准正式发布；仍不提交 `outputs/`、不修改 README。Release 附件从本地 `outputs/SweetVideo-HD-v1.9.1.apk` 单独上传。
 - 保留 GPL-3.0、NOTICE、原作者“白细胞一般兵”和 QQ 群 973792610 的署名。
-- 不把真机验收仍有问题的文件夹视觉描述为已完成或正式可发布。
+- 发布说明和后续交接必须保留“手机已验收、平板新设备待复测”的事实边界。

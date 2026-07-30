@@ -2410,25 +2410,17 @@ private fun FolderHierarchyHeader(
 private val FrostedFolderBackShape = GenericShape { size, _ ->
     val radius = size.height * 0.075f
     val shoulderY = size.height * 0.11f
-    val tabTopEndX = size.width * 0.29f
-    val tabShoulderX = size.width * 0.40f
+    val tabCurveStartX = size.width * 0.27f
+    val tabShoulderX = size.width * 0.41f
 
     moveTo(radius, 0f)
-    lineTo(tabTopEndX - radius, 0f)
-    quadraticTo(
-        tabTopEndX,
+    lineTo(tabCurveStartX, 0f)
+    cubicTo(
+        size.width * 0.31f,
         0f,
-        tabTopEndX + radius * 0.42f,
-        radius * 0.58f
-    )
-    lineTo(
-        tabShoulderX - radius * 0.55f,
-        shoulderY - radius * 0.38f
-    )
-    quadraticTo(
-        tabShoulderX,
+        size.width * 0.34f,
         shoulderY,
-        tabShoulderX + radius,
+        tabShoulderX,
         shoulderY
     )
     lineTo(size.width - radius, shoulderY)
@@ -2456,29 +2448,73 @@ private fun SubfolderCard(
     val lightSurface = surface.red * 0.299f +
         surface.green * 0.587f +
         surface.blue * 0.114f > 0.5f
-    val glassBorder = Color.White.copy(alpha = if (lightSurface) 0.82f else 0.16f)
-    // Pre-composite every folder layer to an opaque color. This preserves the
-    // frosted-white appearance without asking the device GPU to blend several
-    // clipped translucent rectangles on top of each other.
-    val folderBase = surface.copy(alpha = if (lightSurface) 0.98f else 0.94f)
-        .compositeOver(background)
-    val rearBrush = Brush.verticalGradient(
-        listOf(
-            surface.copy(alpha = if (lightSurface) 0.96f else 0.88f)
-                .compositeOver(folderBase),
-            surfaceVariant.copy(alpha = if (lightSurface) 0.34f else 0.54f)
-                .compositeOver(folderBase)
-        )
+    val rearBrush = Brush.linearGradient(
+        colors = if (lightSurface) {
+            listOf(
+                Color.White.copy(alpha = 0.66f).compositeOver(background),
+                Color(0xFFEAF3FF).copy(alpha = 0.38f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.32f).compositeOver(background),
+                Color.White.copy(alpha = 0.52f).compositeOver(background)
+            )
+        } else {
+            listOf(
+                Color.White.copy(alpha = 0.12f).compositeOver(background),
+                surface.copy(alpha = 0.48f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.36f).compositeOver(background)
+            )
+        }
     )
-    val pocketBrush = Brush.verticalGradient(
-        listOf(
-            surface.copy(alpha = 1f).compositeOver(folderBase),
-            surfaceVariant.copy(alpha = if (lightSurface) 0.18f else 0.40f)
-                .compositeOver(folderBase)
-        )
+    val pocketBrush = Brush.linearGradient(
+        colors = if (lightSurface) {
+            listOf(
+                Color.White.copy(alpha = 0.72f).compositeOver(background),
+                Color.White.copy(alpha = 0.48f).compositeOver(background),
+                Color(0xFFE8F1FC).copy(alpha = 0.34f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.30f).compositeOver(background),
+                Color.White.copy(alpha = 0.54f).compositeOver(background)
+            )
+        } else {
+            listOf(
+                Color.White.copy(alpha = 0.14f).compositeOver(background),
+                surface.copy(alpha = 0.52f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.40f).compositeOver(background),
+                Color.White.copy(alpha = 0.08f).compositeOver(background)
+            )
+        }
+    )
+    val glassEdgeBrush = Brush.linearGradient(
+        colors = if (lightSurface) {
+            listOf(
+                Color.White.copy(alpha = 0.98f).compositeOver(background),
+                Color.White.copy(alpha = 0.56f).compositeOver(background),
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.18f)
+                    .compositeOver(background),
+                Color.White.copy(alpha = 0.86f).compositeOver(background)
+            )
+        } else {
+            listOf(
+                Color.White.copy(alpha = 0.28f).compositeOver(background),
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)
+                    .compositeOver(background),
+                Color.White.copy(alpha = 0.12f).compositeOver(background)
+            )
+        }
+    )
+    val playBrush = Brush.radialGradient(
+        colors = if (lightSurface) {
+            listOf(
+                Color.White.copy(alpha = 0.86f).compositeOver(background),
+                Color(0xFFEAF3FF).copy(alpha = 0.52f).compositeOver(background)
+            )
+        } else {
+            listOf(
+                Color.White.copy(alpha = 0.18f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.46f).compositeOver(background)
+            )
+        }
     )
     val pocketShape = RoundedCornerShape(18.dp)
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .aspectRatio(1.48f)
             .combinedClickable(
@@ -2486,78 +2522,70 @@ private fun SubfolderCard(
                 onLongClick = onLongClick
             )
     ) {
+        val pocketTop = maxHeight * 0.18f
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.94f)
                 .align(Alignment.TopStart)
-                .shadow(2.dp, FrostedFolderBackShape, clip = false)
                 .clip(FrostedFolderBackShape)
                 .background(rearBrush)
-                .border(1.dp, glassBorder, FrostedFolderBackShape)
+                .border(1.dp, glassEdgeBrush, FrostedFolderBackShape)
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.82f)
                 .align(Alignment.BottomCenter)
-                .shadow(3.dp, pocketShape, clip = false)
                 .clip(pocketShape)
                 .background(pocketBrush)
-                .border(1.dp, glassBorder, pocketShape)
+                .border(1.dp, glassEdgeBrush, pocketShape)
         )
-        // Content is deliberately a sibling of the frosted pocket instead of a
-        // child. A layout-only overlay cannot become a translucent rectangular
-        // saveLayer, so text and the play button no longer reveal a white block.
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.82f)
-                .align(Alignment.BottomCenter)
+                .padding(
+                    top = pocketTop + 10.dp,
+                    end = 11.dp
+                )
+                .size(34.dp)
+                .align(Alignment.TopEnd)
+                .shadow(1.dp, CircleShape, clip = false)
+                .clip(CircleShape)
+                .background(playBrush, CircleShape)
+                .border(1.dp, glassEdgeBrush, CircleShape)
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .padding(top = 10.dp, end = 11.dp)
-                    .size(34.dp)
-                    .align(Alignment.TopEnd)
-                    .shadow(1.dp, CircleShape, clip = false)
-                    .clip(CircleShape)
-                    .background(
-                        surface.copy(alpha = if (lightSurface) 0.96f else 0.88f)
-                            .compositeOver(folderBase)
-                    )
-                    .border(1.dp, glassBorder, CircleShape)
-            ) {
-                Icon(
-                    Icons.Rounded.PlayArrow,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        .copy(alpha = 0.72f),
-                    modifier = Modifier.size(19.dp)
+            Icon(
+                Icons.Rounded.PlayArrow,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    .copy(alpha = 0.72f),
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(
+                    start = 15.dp,
+                    end = 15.dp,
+                    bottom = 24.dp
                 )
-            }
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(start = 15.dp, end = 15.dp, bottom = 24.dp)
-            ) {
-                Text(
-                    folder.name,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    "共 $videoCount 个视频",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 3.dp)
-                )
-            }
+        ) {
+            Text(
+                folder.name,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "共 $videoCount 个视频",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 3.dp)
+            )
         }
     }
 }

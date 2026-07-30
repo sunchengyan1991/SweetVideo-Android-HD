@@ -25,8 +25,8 @@ android {
         applicationId = "cn.yebing.sweetvideo.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.9.0-hd"
+        versionCode = 15
+        versionName = "1.9.1-hd"
         buildConfigField(
             "String",
             "BAIDU_APP_KEY",

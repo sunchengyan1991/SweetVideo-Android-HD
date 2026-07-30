@@ -14,6 +14,7 @@ import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Rational
 import android.view.ViewGroup
@@ -117,7 +118,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -127,7 +127,6 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import cn.yebing.sweetvideo.android.data.PlaybackCache
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.model.formatDuration
@@ -167,11 +166,10 @@ fun PlayerScreen(
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(60_000)
-        val cacheDataSourceFactory = CacheDataSource.Factory()
-            .setCache(PlaybackCache.get(context))
-            .setUpstreamDataSourceFactory(httpDataSourceFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val dataSourceFactory = DefaultDataSource.Factory(context, cacheDataSourceFactory)
+        // Offline files have their own explicit cache. Streaming through
+        // SimpleCache here can reuse a stale partial span after a Range seek,
+        // which some tablet builds silently resolve by restarting at byte 0.
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(
             dataSourceFactory,
             extractorsFactory
@@ -210,7 +208,11 @@ fun PlayerScreen(
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var gestureKind by remember { mutableStateOf<GestureKind?>(null) }
     var gestureValue by remember { mutableFloatStateOf(0f) }
-    var cloudRefreshAttempts by remember(video.playbackUri) { mutableIntStateOf(0) }
+    var cloudRefreshAttempts by remember(video.uri) { mutableIntStateOf(0) }
+    var pendingCloudSeekPosition by remember(video.uri) {
+        mutableLongStateOf(NO_PENDING_CLOUD_SEEK)
+    }
+    var pendingCloudSeekStartedAt by remember(video.uri) { mutableLongStateOf(0L) }
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -235,8 +237,29 @@ fun PlayerScreen(
 
     fun seekToPosition(positionMs: Long) {
         val target = positionMs.coerceIn(0, safeDuration())
+        if (activeVideo.sourceType == VideoSourceType.BAIDU_NETDISK) {
+            pendingCloudSeekPosition = target
+            pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
+        }
         currentPosition = target
         player.seekTo(target)
+    }
+
+    fun retryCloudPlaybackAt(positionMs: Long): Boolean {
+        if (
+            activeVideo.sourceType != VideoSourceType.BAIDU_NETDISK ||
+            cloudRefreshAttempts >= 1
+        ) {
+            return false
+        }
+        val retryPosition = positionMs.coerceIn(0, safeDuration())
+        cloudRefreshAttempts++
+        pendingCloudSeekPosition = retryPosition
+        pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
+        currentPosition = retryPosition
+        latestSaveProgress(activeVideo.uri, retryPosition, knownDuration())
+        onRetryCloudPlayback(activeVideo, retryPosition)
+        return true
     }
 
     fun seekBy(deltaMs: Long) {
@@ -255,11 +278,6 @@ fun PlayerScreen(
         return MediaItem.Builder()
             .setUri(item.playbackUri ?: item.uri)
             .setMimeType(videoMimeType(item))
-            .apply {
-                if (item.sourceType == VideoSourceType.BAIDU_NETDISK) {
-                    setCustomCacheKey(item.uri)
-                }
-            }
             .setSubtitleConfigurations(listOfNotNull(subtitle))
             .build()
     }
@@ -315,6 +333,12 @@ fun PlayerScreen(
                     activeVideo.durationMs,
                     1
                 )
+                if (
+                    playbackState == Player.STATE_READY &&
+                    pendingCloudSeekPosition < 0
+                ) {
+                    cloudRefreshAttempts = 0
+                }
                 if (playbackState == Player.STATE_ENDED) {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index >= 0 && index < playlist.lastIndex) {
@@ -328,9 +352,12 @@ fun PlayerScreen(
                     activeVideo.sourceType == VideoSourceType.BAIDU_NETDISK &&
                     cloudRefreshAttempts < 1
                 ) {
-                    cloudRefreshAttempts++
-                    persistCurrentProgress()
-                    onRetryCloudPlayback(activeVideo, safePosition())
+                    val retryPosition = cloudPlaybackRecoveryPosition(
+                        pendingSeekPositionMs = pendingCloudSeekPosition,
+                        uiPositionMs = currentPosition,
+                        playerPositionMs = player.currentPosition
+                    )
+                    retryCloudPlaybackAt(retryPosition)
                 }
             }
         }
@@ -369,9 +396,14 @@ fun PlayerScreen(
             video.playbackUri != null &&
             video.playbackUri != activeVideo.playbackUri
         ) {
-            val resumeAt = video.positionMs.coerceAtLeast(safePosition())
+            val resumeAt = cloudPlaybackRecoveryPosition(
+                pendingSeekPositionMs = pendingCloudSeekPosition,
+                uiPositionMs = video.positionMs,
+                playerPositionMs = safePosition()
+            )
             activeVideo = video.copy(positionMs = resumeAt)
             currentPosition = resumeAt
+            pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
             player.setMediaItem(mediaItemFor(activeVideo), resumeAt)
             player.prepare()
             player.playWhenReady = true
@@ -390,7 +422,31 @@ fun PlayerScreen(
 
     LaunchedEffect(player, activeVideo.uri) {
         while (true) {
-            player.currentPosition.takeIf { it >= 0 }?.let { currentPosition = it }
+            player.currentPosition.takeIf { it >= 0 }?.let { observedPosition ->
+                currentPosition = observedPosition
+                val playbackReady = player.playbackState == Player.STATE_READY
+                if (
+                    cloudSeekHasSettled(
+                        pendingSeekPositionMs = pendingCloudSeekPosition,
+                        observedPositionMs = observedPosition,
+                        playbackReady = playbackReady
+                    )
+                ) {
+                    pendingCloudSeekPosition = NO_PENDING_CLOUD_SEEK
+                    pendingCloudSeekStartedAt = 0
+                    cloudRefreshAttempts = 0
+                } else if (
+                    shouldRetryCloudSeekAfterFallback(
+                        pendingSeekPositionMs = pendingCloudSeekPosition,
+                        observedPositionMs = observedPosition,
+                        playbackReady = playbackReady,
+                        elapsedSinceSeekMs = SystemClock.elapsedRealtime() -
+                            pendingCloudSeekStartedAt
+                    )
+                ) {
+                    retryCloudPlaybackAt(pendingCloudSeekPosition)
+                }
+            }
             duration = maxOf(
                 player.duration.takeIf { it > 1_000 } ?: 0,
                 activeVideo.durationMs,
@@ -1102,6 +1158,37 @@ private fun resizeModeLabel(mode: Int): String = when (mode) {
 private fun Float.clean(): String =
     if (this == toInt().toFloat()) toInt().toString() else toString()
 
+internal fun cloudPlaybackRecoveryPosition(
+    pendingSeekPositionMs: Long,
+    uiPositionMs: Long,
+    playerPositionMs: Long
+): Long = if (pendingSeekPositionMs >= 0) {
+    pendingSeekPositionMs
+} else {
+    maxOf(uiPositionMs, playerPositionMs, 0)
+}
+
+internal fun cloudSeekHasSettled(
+    pendingSeekPositionMs: Long,
+    observedPositionMs: Long,
+    playbackReady: Boolean
+): Boolean {
+    if (pendingSeekPositionMs < 0 || !playbackReady) return false
+    val advance = observedPositionMs - pendingSeekPositionMs
+    return advance in CLOUD_SEEK_CONFIRM_ADVANCE_MS..CLOUD_SEEK_CONFIRM_WINDOW_MS
+}
+
+internal fun shouldRetryCloudSeekAfterFallback(
+    pendingSeekPositionMs: Long,
+    observedPositionMs: Long,
+    playbackReady: Boolean,
+    elapsedSinceSeekMs: Long
+): Boolean = pendingSeekPositionMs >= 0 &&
+    playbackReady &&
+    elapsedSinceSeekMs >= CLOUD_SEEK_FALLBACK_GRACE_MS &&
+    abs(observedPositionMs - pendingSeekPositionMs) >
+    CLOUD_SEEK_CONFIRM_TOLERANCE_MS
+
 private fun videoMimeType(video: VideoItem): String? =
     if (video.title.substringAfterLast('.', "").equals("ts", ignoreCase = true) ||
         video.remotePath
@@ -1123,5 +1210,11 @@ private fun subtitleMimeType(uri: Uri): String = when (
     "ass", "ssa" -> MimeTypes.TEXT_SSA
     else -> MimeTypes.APPLICATION_SUBRIP
 }
+
+private const val NO_PENDING_CLOUD_SEEK = -1L
+private const val CLOUD_SEEK_CONFIRM_TOLERANCE_MS = 4_000L
+private const val CLOUD_SEEK_CONFIRM_ADVANCE_MS = 2_000L
+private const val CLOUD_SEEK_CONFIRM_WINDOW_MS = 10_000L
+private const val CLOUD_SEEK_FALLBACK_GRACE_MS = 2_500L
 
 private enum class GestureKind { BRIGHTNESS, VOLUME }
