@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
+import cn.yebing.sweetvideo.android.cloud.baidu.BaiduVideoMetadata
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
@@ -33,7 +34,7 @@ data class ImportResult(
 )
 
 data class CreateFolderResult(
-    val library: LibraryData,
+    val folders: List<LibraryFolder>,
     val folder: LibraryFolder,
     val created: Boolean
 )
@@ -110,17 +111,28 @@ class VideoRepository(private val context: Context) {
                     sourceWidth = file.width,
                     sourceHeight = file.height,
                     sourceSizeBytes = file.sizeBytes,
-                    thumbnailUrl = file.thumbnailUrl
+                    thumbnailUrl = file.thumbnailUrl,
+                    sourceResolutionHint = file.resolutionHint
                 )
                 val index = entries.indexOfFirst { it.uri == value }
                 if (index < 0) {
                     entries += stored
                     imported++
                 } else {
-                    if (entries[index].folderId != targetId) reassigned++
+                    val existing = entries[index]
+                    if (existing.folderId != targetId) reassigned++
                     entries[index] = stored.copy(
-                        customTitle = entries[index].customTitle,
-                        subtitleUri = entries[index].subtitleUri
+                        customTitle = existing.customTitle,
+                        subtitleUri = existing.subtitleUri,
+                        sourceDurationMs = stored.sourceDurationMs.takeIf { it > 0 }
+                            ?: existing.sourceDurationMs,
+                        sourceWidth = stored.sourceWidth.takeIf { it > 0 }
+                            ?: existing.sourceWidth,
+                        sourceHeight = stored.sourceHeight.takeIf { it > 0 }
+                            ?: existing.sourceHeight,
+                        thumbnailUrl = stored.thumbnailUrl ?: existing.thumbnailUrl,
+                        sourceResolutionHint = stored.sourceResolutionHint
+                            ?: existing.sourceResolutionHint
                     )
                 }
             }
@@ -211,17 +223,28 @@ class VideoRepository(private val context: Context) {
                     sourceWidth = file.width,
                     sourceHeight = file.height,
                     sourceSizeBytes = file.sizeBytes,
-                    thumbnailUrl = file.thumbnailUrl
+                    thumbnailUrl = file.thumbnailUrl,
+                    sourceResolutionHint = file.resolutionHint
                 )
                 val index = entries.indexOfFirst { it.uri == file.stableUri }
                 if (index < 0) {
                     entries += stored
                     imported++
                 } else {
-                    if (entries[index].folderId != destinationId) reassigned++
+                    val existing = entries[index]
+                    if (existing.folderId != destinationId) reassigned++
                     entries[index] = stored.copy(
-                        customTitle = entries[index].customTitle,
-                        subtitleUri = entries[index].subtitleUri
+                        customTitle = existing.customTitle,
+                        subtitleUri = existing.subtitleUri,
+                        sourceDurationMs = stored.sourceDurationMs.takeIf { it > 0 }
+                            ?: existing.sourceDurationMs,
+                        sourceWidth = stored.sourceWidth.takeIf { it > 0 }
+                            ?: existing.sourceWidth,
+                        sourceHeight = stored.sourceHeight.takeIf { it > 0 }
+                            ?: existing.sourceHeight,
+                        thumbnailUrl = stored.thumbnailUrl ?: existing.thumbnailUrl,
+                        sourceResolutionHint = stored.sourceResolutionHint
+                            ?: existing.sourceResolutionHint
                     )
                 }
             }
@@ -234,7 +257,43 @@ class VideoRepository(private val context: Context) {
         )
     }
 
-    suspend fun createFolder(name: String, parentId: String?): CreateFolderResult =
+    suspend fun updateBaiduVideoMetadata(
+        metadataByFileId: Map<Long, BaiduVideoMetadata>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (metadataByFileId.isEmpty()) return@withContext false
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        var changed = false
+        entries.indices.forEach { index ->
+            val entry = entries[index]
+            val fileId = entry.remoteFileId ?: return@forEach
+            val metadata = metadataByFileId[fileId] ?: return@forEach
+            val updated = entry.copy(
+                sourceDurationMs = metadata.durationMs.takeIf { it > 0 }
+                    ?: entry.sourceDurationMs,
+                sourceWidth = metadata.width.takeIf { it > 0 } ?: entry.sourceWidth,
+                sourceHeight = metadata.height.takeIf { it > 0 } ?: entry.sourceHeight,
+                thumbnailUrl = metadata.thumbnailUrl ?: entry.thumbnailUrl,
+                sourceResolutionHint = metadata.resolutionHint
+                    ?: entry.sourceResolutionHint
+            )
+            if (updated != entry) {
+                entries[index] = updated
+                changed = true
+            }
+        }
+        if (changed) {
+            writeEntries(entries)
+            preferences.edit().remove(KEY_SNAPSHOT).apply()
+        }
+        changed
+    }
+
+    suspend fun createFolder(
+        name: String,
+        parentId: String?,
+        requestedFolderId: String? = null
+    ): CreateFolderResult =
         withContext(Dispatchers.IO) {
             val migrated = readMigratedStorage()
             val folders = migrated.folders.toMutableList()
@@ -254,14 +313,14 @@ class VideoRepository(private val context: Context) {
                 ?.plus(1)
                 ?: 0
             val folder = existing ?: LibraryFolder(
-                id = newFolderId(),
+                id = requestedFolderId ?: newFolderId(),
                 name = cleanName,
                 parentId = safeParentId,
                 sortOrder = nextSortOrder
             ).also(folders::add)
             if (existing == null) writeFolders(folders)
             CreateFolderResult(
-                library = loadLibraryInternal(migrated.entries, folders),
+                folders = folders,
                 folder = folder,
                 created = existing == null
             )
@@ -332,19 +391,18 @@ class VideoRepository(private val context: Context) {
             loadLibraryInternal(migrated.entries, folders) to true
         }
 
-    suspend fun reorderFolder(folderId: String, targetIndex: Int): LibraryData =
+    suspend fun reorderFolder(folderId: String, targetIndex: Int): List<LibraryFolder> =
         withContext(Dispatchers.IO) {
-            val migrated = readMigratedStorage()
-            val folders = migrated.folders.toMutableList()
+            val folders = readFolders().toMutableList()
             val current = folders.firstOrNull { it.id == folderId }
-                ?: return@withContext loadLibraryInternal(migrated.entries, folders)
+                ?: return@withContext folders
             val siblings = folders
                 .filter { sameFolderLevel(it.parentId, current.parentId) }
                 .sortedWith(compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt })
                 .toMutableList()
             val oldIndex = siblings.indexOfFirst { it.id == folderId }
             if (oldIndex < 0) {
-                return@withContext loadLibraryInternal(migrated.entries, folders)
+                return@withContext folders
             }
             val moved = siblings.removeAt(oldIndex)
             siblings.add(targetIndex.coerceIn(0, siblings.size), moved)
@@ -357,7 +415,7 @@ class VideoRepository(private val context: Context) {
                 }
             }
             writeFolders(folders)
-            loadLibraryInternal(migrated.entries, folders)
+            folders
         }
 
     suspend fun deleteFolder(folderId: String): LibraryData = withContext(Dispatchers.IO) {
@@ -702,7 +760,8 @@ class VideoRepository(private val context: Context) {
                         }.getOrDefault(VideoSourceType.LOCAL),
                         remoteFileId = entry.remoteFileId,
                         remotePath = entry.remotePath,
-                        thumbnailUrl = entry.thumbnailUrl
+                        thumbnailUrl = entry.thumbnailUrl,
+                        resolutionHint = entry.sourceResolutionHint
                     )
                 )
             }
@@ -723,6 +782,7 @@ class VideoRepository(private val context: Context) {
                     .put("sizeBytes", video.sizeBytes)
                     .put("folderId", video.folderId)
                     .put("sourceType", video.sourceType.name)
+                    .put("resolutionHint", video.resolutionHint ?: "")
             )
         }
         preferences.edit().putString(KEY_SNAPSHOT, array.toString()).apply()
@@ -882,7 +942,9 @@ class VideoRepository(private val context: Context) {
                             sourceWidth = item.optInt("sourceWidth", 0),
                             sourceHeight = item.optInt("sourceHeight", 0),
                             sourceSizeBytes = item.optLong("sourceSizeBytes", 0),
-                            thumbnailUrl = item.optString("thumbnailUrl").takeIf(String::isNotBlank)
+                            thumbnailUrl = item.optString("thumbnailUrl").takeIf(String::isNotBlank),
+                            sourceResolutionHint = item.optString("sourceResolutionHint")
+                                .takeIf(String::isNotBlank)
                         )
                     )
                 }
@@ -908,6 +970,7 @@ class VideoRepository(private val context: Context) {
                     .put("sourceHeight", entry.sourceHeight)
                     .put("sourceSizeBytes", entry.sourceSizeBytes)
                     .put("thumbnailUrl", entry.thumbnailUrl ?: "")
+                    .put("sourceResolutionHint", entry.sourceResolutionHint ?: "")
             )
         }
         preferences.edit().putString(KEY_LIBRARY, array.toString()).apply()
@@ -993,7 +1056,8 @@ class VideoRepository(private val context: Context) {
         val sourceWidth: Int = 0,
         val sourceHeight: Int = 0,
         val sourceSizeBytes: Long = 0,
-        val thumbnailUrl: String? = null
+        val thumbnailUrl: String? = null,
+        val sourceResolutionHint: String? = null
     ) {
         val isBaidu: Boolean
             get() = sourceType == VideoSourceType.BAIDU_NETDISK.name ||
@@ -1021,7 +1085,8 @@ class VideoRepository(private val context: Context) {
             sourceType = VideoSourceType.BAIDU_NETDISK,
             remoteFileId = remoteFileId,
             remotePath = remotePath,
-            thumbnailUrl = thumbnailUrl
+            thumbnailUrl = thumbnailUrl,
+            resolutionHint = sourceResolutionHint
         )
     }
 

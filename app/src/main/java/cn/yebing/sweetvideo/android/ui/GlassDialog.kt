@@ -10,6 +10,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
@@ -63,7 +67,7 @@ fun GlassDialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        ConfigureGlassWindow()
+        ConfigureGlassWindow(dimAmount = 0.28f, blurRadius = 72)
         BoxWithConstraints(
             contentAlignment = Alignment.Center,
             modifier = Modifier.fillMaxSize()
@@ -71,27 +75,29 @@ fun GlassDialog(
                 .padding(18.dp)
         ) {
             val cardShape = RoundedCornerShape(if (compact) 24.dp else 28.dp)
+            val lightSurface = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+            val supportsBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(
-                    alpha = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-                        0.985f
+                    alpha = if (supportsBlur) {
+                        if (lightSurface) 0.965f else 0.945f
                     } else {
-                        0.97f
+                        if (lightSurface) 0.97f else 0.95f
                     }
                 ),
                 contentColor = MaterialTheme.colorScheme.onSurface,
                 shape = cardShape,
-                shadowElevation = if (compact) 30.dp else 26.dp,
-                tonalElevation = 2.dp,
+                shadowElevation = if (compact) 22.dp else 20.dp,
+                tonalElevation = 0.dp,
                 modifier = modifier.fillMaxWidth(if (compact) 0.74f else 0.92f)
                     .widthIn(max = if (compact) 360.dp else 640.dp)
                     .heightIn(max = maxHeight * 0.86f)
                     .border(
                         width = 1.dp,
-                        color = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-                            Color.White.copy(alpha = 0.94f)
+                        color = if (lightSurface) {
+                            Color.White.copy(alpha = 0.68f)
                         } else {
-                            Color.White.copy(alpha = 0.22f)
+                            Color.White.copy(alpha = 0.16f)
                         },
                         shape = cardShape
                     )
@@ -117,7 +123,7 @@ fun PreviewMenuDialog(
             dismissing = true
             visible = false
             scope.launch {
-                delay(150)
+                delay(260)
                 onDismissRequest()
                 after()
             }
@@ -130,7 +136,7 @@ fun PreviewMenuDialog(
         onDismissRequest = { dismissThen {} },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        ConfigureGlassWindow(dimAmount = 0.32f, blurRadius = 64, windowAnimation = false)
+        ConfigureGlassWindow(dimAmount = 0.24f, blurRadius = 76, windowAnimation = false)
         BoxWithConstraints(
             contentAlignment = Alignment.Center,
             modifier = Modifier.fillMaxSize()
@@ -141,14 +147,22 @@ fun PreviewMenuDialog(
             val availableHeight = maxHeight
             AnimatedVisibility(
                 visible = visible,
-                enter = fadeIn(tween(170)) +
+                enter = fadeIn(tween(190, easing = LinearOutSlowInEasing)) +
                     scaleIn(
-                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 460f),
-                        initialScale = 0.94f
+                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 340f),
+                        initialScale = 0.965f
                     ) +
-                    slideInVertically(tween(220)) { it / 18 },
-                exit = fadeOut(tween(150)) +
-                    scaleOut(tween(150), targetScale = 0.985f)
+                    slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f)
+                    ) { it / 24 },
+                exit = fadeOut(tween(190, easing = FastOutLinearInEasing)) +
+                    scaleOut(
+                        tween(220, easing = FastOutSlowInEasing),
+                        targetScale = 0.965f
+                    ) +
+                    slideOutVertically(
+                        tween(220, easing = FastOutSlowInEasing)
+                    ) { it / 28 }
             ) {
                 if (landscape) {
                     Row(
@@ -199,20 +213,26 @@ private fun GlassSurface(
     content: @Composable () -> Unit
 ) {
     val shape = RoundedCornerShape(26.dp)
+    val lightSurface = MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val supportsBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(
-            alpha = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) 0.99f else 0.975f
+            alpha = if (supportsBlur) {
+                if (lightSurface) 0.965f else 0.945f
+            } else {
+                if (lightSurface) 0.97f else 0.95f
+            }
         ),
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = shape,
-        shadowElevation = 30.dp,
-        tonalElevation = 2.dp,
+        shadowElevation = 22.dp,
+        tonalElevation = 0.dp,
         modifier = modifier.border(
             width = 1.dp,
-            color = if (MaterialTheme.colorScheme.surface.luminance() > 0.5f) {
-                Color.White.copy(alpha = 0.96f)
+            color = if (lightSurface) {
+                Color.White.copy(alpha = 0.68f)
             } else {
-                Color.White.copy(alpha = 0.22f)
+                Color.White.copy(alpha = 0.16f)
             },
             shape = shape
         ).combinedClickable(onClick = {})

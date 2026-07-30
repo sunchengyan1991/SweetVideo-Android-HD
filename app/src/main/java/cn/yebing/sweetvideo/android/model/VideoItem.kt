@@ -20,6 +20,7 @@ data class VideoItem(
     val remoteFileId: Long? = null,
     val remotePath: String? = null,
     val thumbnailUrl: String? = null,
+    val resolutionHint: String? = null,
     val playbackUri: String? = null
 ) {
     val progress: Float
@@ -33,14 +34,7 @@ data class VideoItem(
         get() = formatDuration(durationMs)
 
     val resolutionTag: String?
-        get() = when {
-            width >= 7680 || height >= 4320 -> "8K Ultra HD"
-            width >= 3840 || height >= 2160 -> "4K Ultra HD"
-            width >= 2560 || height >= 1440 -> "2K"
-            width >= 1920 || height >= 1080 -> "1080P"
-            width > 0 && height > 0 -> "${height}P"
-            else -> null
-        }
+        get() = normalizeResolutionTag(resolutionHint) ?: resolutionTagFor(width, height)
 
     val sizeText: String
         get() = when {
@@ -52,6 +46,51 @@ data class VideoItem(
             else -> "未知大小"
         }
 }
+
+fun normalizeResolutionTag(value: String?): String? {
+    val cleanValue = value?.trim()?.takeIf(String::isNotBlank) ?: return null
+    RESOLUTION_PAIR_PATTERN.find(cleanValue)?.let { match ->
+        val width = match.groupValues[1].toIntOrNull() ?: 0
+        val height = match.groupValues[2].toIntOrNull() ?: 0
+        resolutionTagFor(width, height)?.let { return it }
+    }
+    val normalized = cleanValue.uppercase(Locale.ROOT)
+    return when {
+        "8K" in normalized -> "8K Ultra HD"
+        "4K" in normalized || "2160P" in normalized -> "4K Ultra HD"
+        "2K" in normalized || "1440P" in normalized -> "2K"
+        else -> RESOLUTION_HEIGHT_PATTERN.find(normalized)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?.takeIf { it in 144..4320 }
+            ?.let { height ->
+                when {
+                    height >= 4320 -> "8K Ultra HD"
+                    height >= 2160 -> "4K Ultra HD"
+                    height >= 1440 -> "2K"
+                    height >= 1080 -> "1080P"
+                    else -> "${height}P"
+                }
+            }
+    }
+}
+
+fun resolutionTagFor(width: Int, height: Int): String? {
+    if (width <= 0 || height <= 0) return null
+    val longEdge = maxOf(width, height)
+    val shortEdge = minOf(width, height)
+    return when {
+        longEdge >= 7680 || shortEdge >= 4320 -> "8K Ultra HD"
+        longEdge >= 3840 || shortEdge >= 2160 -> "4K Ultra HD"
+        longEdge >= 2560 || shortEdge >= 1440 -> "2K"
+        longEdge >= 1920 || shortEdge >= 1080 -> "1080P"
+        else -> "${shortEdge}P"
+    }
+}
+
+private val RESOLUTION_PAIR_PATTERN = Regex("""(\d{2,5})\s*[xX×*]\s*(\d{2,5})""")
+private val RESOLUTION_HEIGHT_PATTERN = Regex("""(?:^|[^\d])(\d{3,4})\s*P(?:[^\d]|$)""")
 
 enum class VideoSourceType {
     LOCAL,

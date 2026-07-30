@@ -2,6 +2,7 @@ package cn.yebing.sweetvideo.android
 
 import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,11 +31,13 @@ class MainActivity : ComponentActivity() {
     private val viewModel: SweetVideoViewModel by viewModels()
     private var incomingVideoUri by mutableStateOf<Uri?>(null)
     private var pendingSubtitleVideoUri by mutableStateOf<String?>(null)
+    private var playerVisible = false
+    private var requestedDarkTheme: Boolean? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        hideSystemBars()
+        updateSystemBars()
         incomingVideoUri = extractVideoUri(intent)
 
         setContent {
@@ -109,6 +112,11 @@ class MainActivity : ComponentActivity() {
 
             SweetVideoTheme(darkTheme = state.darkTheme) {
                 val current = state.currentVideo
+                LaunchedEffect(current != null, state.darkTheme) {
+                    playerVisible = current != null
+                    requestedDarkTheme = state.darkTheme
+                    updateSystemBars()
+                }
                 if (current != null) {
                     PlayerScreen(
                         video = current,
@@ -217,16 +225,33 @@ class MainActivity : ComponentActivity() {
         incomingVideoUri = extractVideoUri(intent)
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateSystemBars()
     }
 
-    private fun hideSystemBars() {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) updateSystemBars()
+    }
+
+    private fun updateSystemBars() {
+        val portraitHome = !playerVisible &&
+            resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (portraitHome) {
+                show(WindowInsetsCompat.Type.systemBars())
+                val systemDarkTheme = (
+                    resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                    ) == Configuration.UI_MODE_NIGHT_YES
+                val darkTheme = requestedDarkTheme ?: systemDarkTheme
+                isAppearanceLightStatusBars = !darkTheme
+                isAppearanceLightNavigationBars = !darkTheme
+            } else {
+                hide(WindowInsetsCompat.Type.systemBars())
+                systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
         }
     }
 
