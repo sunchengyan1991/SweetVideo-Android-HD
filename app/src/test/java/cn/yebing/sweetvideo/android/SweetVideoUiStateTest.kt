@@ -3,7 +3,10 @@ package cn.yebing.sweetvideo.android
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SweetVideoUiStateTest {
@@ -93,6 +96,127 @@ class SweetVideoUiStateTest {
 
         assertEquals("lesson.mp4", state.folderPreviewVideo(firstUnit.id)?.uri)
         assertEquals(null, state.folderPreviewVideo(secondUnit.id))
+    }
+
+    @Test
+    fun sidebarCountsAllDescendantVideosInOneSnapshot() {
+        val data = buildFolderSidebarData(
+            folders = listOf(secondUnit, lesson, root, firstUnit),
+            videos = videos,
+            sortMode = FolderSortMode.ADDED,
+            ascending = true,
+            expandedFolderIds = setOf(root.id, firstUnit.id)
+        )
+
+        assertEquals(3, data.videoCounts[HOME_FOLDER_ID])
+        assertEquals(3, data.videoCounts[root.id])
+        assertEquals(2, data.videoCounts[firstUnit.id])
+        assertEquals(1, data.videoCounts[lesson.id])
+        assertEquals(0, data.videoCounts[secondUnit.id])
+        assertEquals(
+            listOf(
+                root.id to 0,
+                firstUnit.id to 1,
+                lesson.id to 2,
+                secondUnit.id to 1
+            ),
+            data.tree.map { it.folder.id to it.depth }
+        )
+    }
+
+    @Test
+    fun sidebarCountSortReusesThePrecomputedCounts() {
+        val data = buildFolderSidebarData(
+            folders = listOf(secondUnit, lesson, root, firstUnit),
+            videos = videos,
+            sortMode = FolderSortMode.COUNT,
+            ascending = true,
+            expandedFolderIds = setOf(root.id)
+        )
+
+        assertEquals(
+            listOf(secondUnit.id, firstUnit.id),
+            data.tree.filter { it.depth == 1 }.map { it.folder.id }
+        )
+    }
+
+    @Test
+    fun sidebarStartsCollapsedAndOnlyShowsTopLevelFolders() {
+        val data = buildFolderSidebarData(
+            folders = listOf(secondUnit, lesson, root, firstUnit),
+            videos = videos,
+            sortMode = FolderSortMode.ADDED,
+            ascending = true
+        )
+
+        assertEquals(listOf(root.id to 0), data.tree.map { it.folder.id to it.depth })
+    }
+
+    @Test
+    fun selectingNestedFolderExpandsOnlyItsAncestorPath() {
+        assertEquals(
+            setOf(root.id, firstUnit.id, lesson.id),
+            expandedFolderPathIds(
+                folders = listOf(secondUnit, lesson, root, firstUnit),
+                selectedFolderId = lesson.id
+            )
+        )
+        assertEquals(
+            setOf(root.id, secondUnit.id),
+            expandedFolderPathIds(
+                folders = listOf(secondUnit, lesson, root, firstUnit),
+                selectedFolderId = secondUnit.id
+            )
+        )
+    }
+
+    @Test
+    fun metadataProbeSelectionDoesNotStarveLaterFiles() {
+        val ids = (1L..40L).toList()
+        val firstBatch = selectBaiduMetadataProbeIds(ids, emptyMap(), limit = 30)
+        val attempts = firstBatch.associateWith { 1 }
+        val secondBatch = selectBaiduMetadataProbeIds(ids, attempts, limit = 30)
+
+        assertEquals((1L..30L).toList(), firstBatch)
+        assertTrue((31L..40L).all { it in secondBatch })
+    }
+
+    @Test
+    fun cloudVideoWithResolutionStillRefreshesWhenItsThumbnailIsMissing() {
+        val video = VideoItem(
+            uri = "baidupan://file/42",
+            title = "lesson.mp4",
+            width = 1280,
+            height = 720,
+            sourceType = VideoSourceType.BAIDU_NETDISK,
+            remoteFileId = 42
+        )
+
+        assertTrue(shouldRefreshBaiduVideoMetadata(video))
+        assertTrue(
+            shouldRefreshBaiduVideoMetadata(
+                video.copy(thumbnailUrl = "https://expired.example.com/lesson.jpg")
+            )
+        )
+        assertFalse(
+            shouldRefreshBaiduVideoMetadata(
+                video.copy(thumbnailSourceUri = "https://d.pcs.baidu.com/file/42")
+            )
+        )
+    }
+
+    @Test
+    fun cloudAudioDoesNotRequestVideoResolutionProbe() {
+        val audio = VideoItem(
+            uri = "baidupan://file/84",
+            title = "lesson.mp3",
+            sourceType = VideoSourceType.BAIDU_NETDISK,
+            remoteFileId = 84,
+            thumbnailSourceUri = "https://d.pcs.baidu.com/file/84"
+        )
+
+        assertTrue(audio.isAudioItem)
+        assertFalse(shouldRefreshBaiduVideoMetadata(audio))
     }
 
     private fun state(selectedFolderId: String) = SweetVideoUiState(

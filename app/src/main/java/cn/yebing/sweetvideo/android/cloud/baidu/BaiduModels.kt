@@ -29,10 +29,23 @@ data class BaiduCloudFile(
             return name.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS
         }
 
+    val isAudio: Boolean
+        get() {
+            if (isDirectory) return false
+            return name.substringAfterLast('.', "").lowercase() in AUDIO_EXTENSIONS
+        }
+
+    val isPlayableMedia: Boolean
+        get() = isVideo || isAudio
+
     private companion object {
         val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts",
             "flv", "wmv", "rmvb", "3gp", "mpg", "mpeg", "vob", "ogv"
+        )
+        val AUDIO_EXTENSIONS = setOf(
+            "mp3", "m4a", "aac", "flac", "wav", "ogg", "oga", "opus",
+            "amr", "3ga", "ac3", "ec3"
         )
     }
 }

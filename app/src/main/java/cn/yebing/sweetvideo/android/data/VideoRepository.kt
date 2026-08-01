@@ -96,7 +96,7 @@ class VideoRepository(private val context: Context) {
         var imported = 0
         var reassigned = 0
 
-        files.filter { !it.isDirectory && it.isVideo }
+        files.filter { !it.isDirectory && it.isPlayableMedia }
             .distinctBy(BaiduCloudFile::fsId)
             .forEach { file ->
                 val value = file.stableUri
@@ -208,7 +208,7 @@ class VideoRepository(private val context: Context) {
         }
 
         request.files
-            .filter { !it.isDirectory && it.isVideo }
+            .filter { !it.isDirectory && it.isPlayableMedia }
             .distinctBy(BaiduCloudFile::fsId)
             .forEach { file ->
                 val destinationId = destinationFolder(file)
@@ -711,6 +711,13 @@ class VideoRepository(private val context: Context) {
     }
 
     private fun readSnapshot(migrated: MigratedStorage): LibraryData? {
+        if (
+            !isCompatibleVideoSnapshotVersion(
+                preferences.getInt(KEY_SNAPSHOT_VERSION, 0)
+            )
+        ) {
+            return null
+        }
         val array = runCatching {
             JSONArray(preferences.getString(KEY_SNAPSHOT, "[]") ?: "[]")
         }.getOrNull() ?: return null
@@ -785,7 +792,10 @@ class VideoRepository(private val context: Context) {
                     .put("resolutionHint", video.resolutionHint ?: "")
             )
         }
-        preferences.edit().putString(KEY_SNAPSHOT, array.toString()).apply()
+        preferences.edit()
+            .putString(KEY_SNAPSHOT, array.toString())
+            .putInt(KEY_SNAPSHOT_VERSION, CURRENT_VIDEO_SNAPSHOT_VERSION)
+            .apply()
     }
 
     private fun readMigratedStorage(): MigratedStorage {
@@ -1072,7 +1082,7 @@ class VideoRepository(private val context: Context) {
             title = customTitle?.takeIf(String::isNotBlank)
                 ?: sourceTitle?.takeIf(String::isNotBlank)
                 ?: remotePath?.substringAfterLast('/')
-                ?: "百度网盘视频",
+                ?: "百度网盘媒体",
             durationMs = sourceDurationMs,
             width = sourceWidth,
             height = sourceHeight,
@@ -1102,6 +1112,7 @@ class VideoRepository(private val context: Context) {
         private const val KEY_DURATIONS = "known_durations"
         private const val KEY_LAST_PLAYED = "last_played"
         private const val KEY_SNAPSHOT = "video_snapshot_v1"
+        private const val KEY_SNAPSHOT_VERSION = "video_snapshot_version"
         private const val MAX_DIRECTORY_DEPTH = 48
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts",
@@ -1109,3 +1120,8 @@ class VideoRepository(private val context: Context) {
         )
     }
 }
+
+internal const val CURRENT_VIDEO_SNAPSHOT_VERSION = 2
+
+internal fun isCompatibleVideoSnapshotVersion(storedVersion: Int): Boolean =
+    storedVersion == CURRENT_VIDEO_SNAPSHOT_VERSION

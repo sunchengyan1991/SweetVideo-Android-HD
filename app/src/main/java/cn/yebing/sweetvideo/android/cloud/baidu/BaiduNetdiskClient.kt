@@ -125,9 +125,9 @@ class BaiduNetdiskClient(
             )
         )
         val info = json.optJSONArray("list")?.optJSONObject(0)
-            ?: throw BaiduApiException(-1, "未能获取网盘视频播放地址")
+            ?: throw BaiduApiException(-1, "未能获取网盘音视频播放地址")
         val dlink = info.optString("dlink")
-        if (dlink.isBlank()) throw BaiduApiException(-1, "该网盘视频暂时不能在线播放")
+        if (dlink.isBlank()) throw BaiduApiException(-1, "该网盘音视频暂时不能在线播放")
         val token = requiredSession().accessToken
         if (dlink.contains("access_token=")) dlink
         else "$dlink${if ('?' in dlink) '&' else '?'}access_token=${encode(token)}"
@@ -291,7 +291,9 @@ class BaiduNetdiskClient(
                 .mapNotNull { key -> thumbs?.optString(key)?.takeIf(String::isNotBlank) }
                 .firstOrNull(),
             resolutionHint = resolutionValue,
-            probeUrl = optString("dlink").takeIf(String::isNotBlank)
+            probeUrl = optString("dlink")
+                .takeIf(String::isNotBlank)
+                ?.let(::authenticatedDownloadUrl)
         )
     }
 
@@ -347,7 +349,7 @@ class BaiduNetdiskClient(
         6, 110, 111, -6 -> "百度网盘授权已过期，请重新登录"
         -7, 31066 -> "当前目录不存在或已被移动"
         31034 -> "请求过于频繁，请稍后再试"
-        31045 -> "百度网盘视频暂时无法生成播放地址"
+        31045 -> "百度网盘音视频暂时无法生成播放地址"
         else -> "百度网盘请求失败（$errno）"
     }
 

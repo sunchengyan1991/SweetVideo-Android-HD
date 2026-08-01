@@ -202,22 +202,133 @@ data class SweetVideoUiState(
     }
 }
 
+internal data class FolderSidebarData(
+    val tree: List<FolderTreeEntry>,
+    val videoCounts: Map<String, Int>
+)
+
+internal fun buildFolderSidebarData(
+    folders: List<LibraryFolder>,
+    videos: List<VideoItem>,
+    sortMode: FolderSortMode,
+    ascending: Boolean,
+    expandedFolderIds: Set<String> = emptySet()
+): FolderSidebarData {
+    val videoCounts = calculateFolderVideoCounts(folders, videos)
+    val childrenByParent = folders.groupBy { folder ->
+        folder.parentId?.takeUnless { it == HOME_FOLDER_ID }
+    }
+
+    fun sorted(values: List<LibraryFolder>): List<LibraryFolder> {
+        val ordered = when (sortMode) {
+            FolderSortMode.ADDED -> values.sortedWith(
+                compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
+            )
+            FolderSortMode.NAME -> values.sortedBy { it.name.lowercase() }
+            FolderSortMode.COUNT -> values.sortedBy { videoCounts[it.id] ?: 0 }
+        }
+        return if (ascending) ordered else ordered.asReversed()
+    }
+
+    val tree = mutableListOf<FolderTreeEntry>()
+    val visited = mutableSetOf<String>()
+    fun addBranch(folder: LibraryFolder, depth: Int) {
+        if (!visited.add(folder.id)) return
+        tree += FolderTreeEntry(folder, depth)
+        if (folder.id in expandedFolderIds) {
+            sorted(childrenByParent[folder.id].orEmpty())
+                .forEach { addBranch(it, depth + 1) }
+        }
+    }
+    sorted(childrenByParent[null].orEmpty()).forEach { addBranch(it, 0) }
+    val folderIds = folders.mapTo(mutableSetOf(), LibraryFolder::id)
+    sorted(
+        folders.filter { folder ->
+            folder.id !in visited &&
+                folder.parentId != HOME_FOLDER_ID &&
+                folder.parentId !in folderIds
+        }
+    ).forEach { addBranch(it, 0) }
+
+    return FolderSidebarData(tree, videoCounts)
+}
+
+internal fun expandedFolderPathIds(
+    folders: List<LibraryFolder>,
+    selectedFolderId: String
+): Set<String> {
+    val byId = folders.associateBy(LibraryFolder::id)
+    val result = linkedSetOf<String>()
+    var current = byId[selectedFolderId]
+    while (current != null && result.add(current.id)) {
+        current = current.parentId?.let(byId::get)
+    }
+    return result
+}
+
+internal fun calculateFolderVideoCounts(
+    folders: List<LibraryFolder>,
+    videos: List<VideoItem>
+): Map<String, Int> {
+    val directCounts = videos.groupingBy(VideoItem::folderId).eachCount()
+    val childrenByParent = folders.groupBy(LibraryFolder::parentId)
+    val cached = mutableMapOf<String, Int>()
+    val visiting = mutableSetOf<String>()
+
+    fun count(folderId: String): Int {
+        cached[folderId]?.let { return it }
+        if (!visiting.add(folderId)) return directCounts[folderId] ?: 0
+        val total = (directCounts[folderId] ?: 0) +
+            childrenByParent[folderId].orEmpty().sumOf { count(it.id) }
+        visiting.remove(folderId)
+        cached[folderId] = total
+        return total
+    }
+
+    folders.forEach { count(it.id) }
+    return cached + (HOME_FOLDER_ID to videos.size)
+}
+
 private fun List<VideoItem>.withCachedDimensions(
     statuses: Map<String, OfflineCacheStatus>
-): List<VideoItem> = map { video ->
-    val status = statuses[video.uri]
-    if (
-        video.sourceType == VideoSourceType.BAIDU_NETDISK &&
-        status?.state == OfflineCacheState.CACHED &&
-        status.width > 0 &&
-        status.height > 0 &&
-        (video.width <= 0 || video.height <= 0)
-    ) {
-        video.copy(width = status.width, height = status.height)
-    } else {
-        video
+): List<VideoItem> {
+    var changed = false
+    val updated = map { video ->
+        val status = statuses[video.uri]
+        if (
+            video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+            status?.state == OfflineCacheState.CACHED &&
+            status.width > 0 &&
+            status.height > 0 &&
+            (video.width <= 0 || video.height <= 0)
+        ) {
+            changed = true
+            video.copy(width = status.width, height = status.height)
+        } else {
+            video
+        }
     }
+    return if (changed) updated else this
 }
+
+internal fun shouldRefreshBaiduVideoMetadata(video: VideoItem): Boolean =
+    video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+        video.remoteFileId != null &&
+        (
+            (!video.isAudioItem && video.resolutionTag == null) ||
+                video.thumbnailSourceUri.isNullOrBlank()
+            )
+
+internal fun selectBaiduMetadataProbeIds(
+    fileIds: List<Long>,
+    attemptCounts: Map<Long, Int>,
+    limit: Int
+): List<Long> = fileIds.asSequence()
+    .filter { it > 0 }
+    .distinct()
+    .sortedBy { attemptCounts[it] ?: 0 }
+    .take(limit.coerceAtLeast(0))
+    .toList()
 
 class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = VideoRepository(application)
@@ -231,7 +342,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private val folderReorderMutex = Mutex()
     private val baiduMetadataMutex = Mutex()
     private val baiduMetadataProbeSemaphore = Semaphore(3)
-    private val baiduMetadataProbeAttempts = mutableSetOf<Long>()
+    private val baiduMetadataProbeAttempts = mutableMapOf<Long, Int>()
     private val _uiState = MutableStateFlow(
         SweetVideoUiState(
             selectedFolderId = settings.getString(
@@ -359,12 +470,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             val result = repository.addBaiduVideos(files, target)
             val message = when {
                 result.importedCount > 0 && result.reassignedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个视频，移动 ${result.reassignedCount} 个到当前文件夹"
+                    "已从百度网盘添加 ${result.importedCount} 个音视频，移动 ${result.reassignedCount} 个到当前文件夹"
                 result.importedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个视频"
+                    "已从百度网盘添加 ${result.importedCount} 个音视频"
                 result.reassignedCount > 0 ->
-                    "已将 ${result.reassignedCount} 个网盘视频移动到当前文件夹"
-                else -> "所选网盘视频已在播放列表中"
+                    "已将 ${result.reassignedCount} 个网盘音视频移动到当前文件夹"
+                else -> "所选网盘音视频已在播放列表中"
             }
             _uiState.update {
                 it.copy(
@@ -388,12 +499,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             val directoryCount = request.directoryRoots.distinct().size
             val message = when {
                 result.importedCount > 0 && directoryCount > 0 ->
-                    "已递归导入 ${result.importedCount} 个网盘视频，并保留目录结构"
+                    "已递归导入 ${result.importedCount} 个网盘音视频，并保留目录结构"
                 result.importedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个视频"
+                    "已从百度网盘添加 ${result.importedCount} 个音视频"
                 result.reassignedCount > 0 ->
-                    "已更新 ${result.reassignedCount} 个网盘视频所在文件夹"
-                else -> "所选网盘视频已在播放列表中"
+                    "已更新 ${result.reassignedCount} 个网盘音视频所在文件夹"
+                else -> "所选网盘音视频已在播放列表中"
             }
             _uiState.update {
                 it.copy(
@@ -415,9 +526,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             baiduMetadataMutex.withLock {
                 val candidates = _uiState.value.videos.filter {
-                    it.sourceType == VideoSourceType.BAIDU_NETDISK &&
-                        it.remoteFileId != null &&
-                        it.resolutionTag == null &&
+                    shouldRefreshBaiduVideoMetadata(it) &&
                         (
                             requestedFolderId == HOME_FOLDER_ID ||
                                 it.folderId == requestedFolderId
@@ -434,11 +543,21 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 val unresolved = _uiState.value.videos
                     .filter { video ->
                         video.uri in candidates.map(VideoItem::uri) &&
+                            !video.isAudioItem &&
                             video.resolutionTag == null
                     }
                     .mapNotNull(VideoItem::remoteFileId)
-                    .filter { baiduMetadataProbeAttempts.add(it) }
-                    .take(MAX_REMOTE_METADATA_PROBES)
+                    .let { fileIds ->
+                        selectBaiduMetadataProbeIds(
+                            fileIds = fileIds,
+                            attemptCounts = baiduMetadataProbeAttempts,
+                            limit = MAX_REMOTE_METADATA_PROBES
+                        )
+                    }
+                unresolved.forEach { fileId ->
+                    baiduMetadataProbeAttempts[fileId] =
+                        (baiduMetadataProbeAttempts[fileId] ?: 0) + 1
+                }
                 if (unresolved.isEmpty()) return@withLock
                 val probedMetadata = coroutineScope {
                     unresolved.map { fileId ->
@@ -476,6 +595,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                         width = value.width.takeIf { it > 0 } ?: video.width,
                         height = value.height.takeIf { it > 0 } ?: video.height,
                         thumbnailUrl = value.thumbnailUrl ?: video.thumbnailUrl,
+                        thumbnailSourceUri = value.probeUrl ?: video.thumbnailSourceUri,
                         resolutionHint = value.resolutionHint ?: video.resolutionHint
                     )
                 }
@@ -767,7 +887,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             it.uri in uris && it.sourceType == VideoSourceType.BAIDU_NETDISK
         }
         if (videos.isEmpty()) {
-            _uiState.update { it.copy(notice = "所选项目中没有百度网盘视频") }
+            _uiState.update { it.copy(notice = "所选项目中没有百度网盘音视频") }
             return
         }
         viewModelScope.launch {
@@ -1048,7 +1168,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
         val fileId = video.remoteFileId
         if (fileId == null) {
-            _uiState.update { it.copy(notice = "这个网盘视频缺少文件标识，请重新添加") }
+            _uiState.update { it.copy(notice = "这个网盘音视频缺少文件标识，请重新添加") }
             return
         }
         viewModelScope.launch {
@@ -1067,7 +1187,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            notice = error.message ?: "百度网盘视频暂时无法播放"
+                            notice = error.message ?: "百度网盘音视频暂时无法播放"
                         )
                     }
                 }
@@ -1075,7 +1195,13 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun retryCloudPlayback(video: VideoItem, positionMs: Long) {
-        play(video.copy(positionMs = positionMs, playbackUri = null))
+        play(
+            video.copy(
+                positionMs = positionMs,
+                playbackUri = null,
+                playbackRequestId = video.playbackRequestId + 1
+            )
+        )
     }
 
     fun closePlayer() {

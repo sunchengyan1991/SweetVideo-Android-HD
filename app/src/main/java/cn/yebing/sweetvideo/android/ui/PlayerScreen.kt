@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.util.Rational
 import android.view.ViewGroup
 import android.widget.Toast
@@ -32,8 +33,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -116,8 +117,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -132,6 +137,7 @@ import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.model.formatDuration
 import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 @Composable
 @androidx.media3.common.util.UnstableApi
@@ -166,6 +172,42 @@ fun PlayerScreen(
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(60_000)
+            .setTransferListener(
+                object : TransferListener {
+                    override fun onTransferInitializing(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) = Unit
+
+                    override fun onTransferStart(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) {
+                        if (isNetwork) {
+                            Log.d(
+                                PLAYER_LOG_TAG,
+                                "network request bytePosition=${dataSpec.position} " +
+                                    "length=${dataSpec.length}"
+                            )
+                        }
+                    }
+
+                    override fun onBytesTransferred(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean,
+                        bytesTransferred: Int
+                    ) = Unit
+
+                    override fun onTransferEnd(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) = Unit
+                }
+            )
         // Offline files have their own explicit cache. Streaming through
         // SimpleCache here can reuse a stale partial span after a Range seek,
         // which some tablet builds silently resolve by restarting at byte 0.
@@ -197,7 +239,11 @@ fun PlayerScreen(
     var controlsLocked by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
-    var currentPosition by remember { mutableLongStateOf(video.positionMs) }
+    var currentPosition by remember {
+        mutableLongStateOf(
+            if (usesRemoteCloudStreaming(video)) 0 else video.positionMs
+        )
+    }
     var duration by remember { mutableLongStateOf(video.durationMs.coerceAtLeast(1)) }
     var speed by remember { mutableFloatStateOf(1f) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -208,11 +254,25 @@ fun PlayerScreen(
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var gestureKind by remember { mutableStateOf<GestureKind?>(null) }
     var gestureValue by remember { mutableFloatStateOf(0f) }
+    var gestureSeekPosition by remember { mutableLongStateOf(video.positionMs) }
+    var gestureSeekDelta by remember { mutableLongStateOf(0L) }
     var cloudRefreshAttempts by remember(video.uri) { mutableIntStateOf(0) }
+    var playerSeekEnforcementAttempts by remember(video.uri) { mutableIntStateOf(0) }
     var pendingCloudSeekPosition by remember(video.uri) {
-        mutableLongStateOf(NO_PENDING_CLOUD_SEEK)
+        mutableLongStateOf(initialRemoteSeekPosition(video))
     }
-    var pendingCloudSeekStartedAt by remember(video.uri) { mutableLongStateOf(0L) }
+    var pendingCloudSeekStartedAt by remember(video.uri) {
+        mutableLongStateOf(
+            if (initialRemoteSeekPosition(video) >= 0) {
+                SystemClock.elapsedRealtime()
+            } else {
+                0L
+            }
+        )
+    }
+    var lastReliablePosition by remember(video.uri) {
+        mutableLongStateOf(video.positionMs.coerceAtLeast(0))
+    }
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -221,6 +281,13 @@ fun PlayerScreen(
 
     fun safePosition(): Long =
         player.currentPosition.takeIf { it >= 0 } ?: currentPosition.coerceAtLeast(0)
+
+    fun progressPosition(): Long = playbackPositionForPersistence(
+        requiresRemoteSeekConfirmation = usesRemoteCloudStreaming(activeVideo),
+        pendingSeekPositionMs = pendingCloudSeekPosition,
+        playerPositionMs = player.currentPosition,
+        lastReliablePositionMs = lastReliablePosition
+    )
 
     fun knownDuration(): Long = maxOf(
         player.duration.takeIf { it > 1_000 } ?: 0,
@@ -232,38 +299,7 @@ fun PlayerScreen(
 
     fun persistCurrentProgress(synchronous: Boolean = false) {
         val callback = if (synchronous) latestFlushProgress else latestSaveProgress
-        callback(activeVideo.uri, safePosition(), knownDuration())
-    }
-
-    fun seekToPosition(positionMs: Long) {
-        val target = positionMs.coerceIn(0, safeDuration())
-        if (activeVideo.sourceType == VideoSourceType.BAIDU_NETDISK) {
-            pendingCloudSeekPosition = target
-            pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
-        }
-        currentPosition = target
-        player.seekTo(target)
-    }
-
-    fun retryCloudPlaybackAt(positionMs: Long): Boolean {
-        if (
-            activeVideo.sourceType != VideoSourceType.BAIDU_NETDISK ||
-            cloudRefreshAttempts >= 1
-        ) {
-            return false
-        }
-        val retryPosition = positionMs.coerceIn(0, safeDuration())
-        cloudRefreshAttempts++
-        pendingCloudSeekPosition = retryPosition
-        pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
-        currentPosition = retryPosition
-        latestSaveProgress(activeVideo.uri, retryPosition, knownDuration())
-        onRetryCloudPlayback(activeVideo, retryPosition)
-        return true
-    }
-
-    fun seekBy(deltaMs: Long) {
-        seekToPosition(safePosition() + deltaMs)
+        callback(activeVideo.uri, progressPosition(), knownDuration())
     }
 
     fun mediaItemFor(item: VideoItem): MediaItem {
@@ -280,6 +316,61 @@ fun PlayerScreen(
             .setMimeType(videoMimeType(item))
             .setSubtitleConfigurations(listOfNotNull(subtitle))
             .build()
+    }
+
+    fun seekToPosition(positionMs: Long) {
+        val target = positionMs.coerceIn(0, safeDuration())
+        val remoteStreaming = usesRemoteCloudStreaming(activeVideo)
+        if (remoteStreaming) {
+            pendingCloudSeekPosition = target
+            pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
+            playerSeekEnforcementAttempts = 0
+        }
+        Log.d(
+            PLAYER_LOG_TAG,
+            "seek requested target=$target current=${player.currentPosition} " +
+                "remote=$remoteStreaming seekable=${player.isCurrentMediaItemSeekable}"
+        )
+        player.seekTo(target)
+    }
+
+    fun retryCloudPlaybackAt(positionMs: Long): Boolean {
+        if (
+            !usesRemoteCloudStreaming(activeVideo) ||
+            cloudRefreshAttempts >= MAX_CLOUD_SEEK_RECOVERY_ATTEMPTS
+        ) {
+            return false
+        }
+        val retryPosition = positionMs.coerceIn(0, safeDuration())
+        cloudRefreshAttempts++
+        playerSeekEnforcementAttempts = 0
+        pendingCloudSeekPosition = retryPosition
+        pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
+        Log.w(
+            PLAYER_LOG_TAG,
+            "refreshing remote source target=$retryPosition " +
+                "current=${player.currentPosition} attempt=$cloudRefreshAttempts"
+        )
+        onRetryCloudPlayback(activeVideo, retryPosition)
+        return true
+    }
+
+    fun enforcePendingCloudSeek() {
+        val target = pendingCloudSeekPosition
+        if (
+            target < 0 ||
+            !player.isCurrentMediaItemSeekable ||
+            abs(player.currentPosition - target) <= CLOUD_SEEK_CONFIRM_TOLERANCE_MS ||
+            playerSeekEnforcementAttempts >= MAX_PLAYER_SEEK_ENFORCEMENT_ATTEMPTS
+        ) {
+            return
+        }
+        playerSeekEnforcementAttempts++
+        player.seekTo(target)
+    }
+
+    fun seekBy(deltaMs: Long) {
+        seekToPosition(safePosition() + deltaMs)
     }
 
     fun selectVideo(item: VideoItem) {
@@ -339,6 +430,15 @@ fun PlayerScreen(
                 ) {
                     cloudRefreshAttempts = 0
                 }
+                if (playbackState == Player.STATE_READY) {
+                    Log.d(
+                        PLAYER_LOG_TAG,
+                        "ready position=${player.currentPosition} " +
+                            "pending=$pendingCloudSeekPosition " +
+                            "seekable=${player.isCurrentMediaItemSeekable}"
+                    )
+                    enforcePendingCloudSeek()
+                }
                 if (playbackState == Player.STATE_ENDED) {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index >= 0 && index < playlist.lastIndex) {
@@ -347,10 +447,20 @@ fun PlayerScreen(
                 }
             }
 
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                Log.d(
+                    PLAYER_LOG_TAG,
+                    "timeline reason=$reason position=${player.currentPosition} " +
+                        "pending=$pendingCloudSeekPosition " +
+                        "seekable=${player.isCurrentMediaItemSeekable}"
+                )
+                enforcePendingCloudSeek()
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 if (
-                    activeVideo.sourceType == VideoSourceType.BAIDU_NETDISK &&
-                    cloudRefreshAttempts < 1
+                    usesRemoteCloudStreaming(activeVideo) &&
+                    cloudRefreshAttempts < MAX_CLOUD_SEEK_RECOVERY_ATTEMPTS
                 ) {
                     val retryPosition = cloudPlaybackRecoveryPosition(
                         pendingSeekPositionMs = pendingCloudSeekPosition,
@@ -359,6 +469,13 @@ fun PlayerScreen(
                     )
                     retryCloudPlaybackAt(retryPosition)
                 }
+                Log.e(
+                    PLAYER_LOG_TAG,
+                    "player error code=${error.errorCode} " +
+                        "position=${player.currentPosition} " +
+                        "remote=${usesRemoteCloudStreaming(activeVideo)}",
+                    error
+                )
             }
         }
         player.addListener(listener)
@@ -390,11 +507,18 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(video.playbackUri) {
+    LaunchedEffect(video.playbackUri, video.positionMs, video.playbackRequestId) {
         if (
             video.uri == activeVideo.uri &&
-            video.playbackUri != null &&
-            video.playbackUri != activeVideo.playbackUri
+            shouldApplyCloudPlaybackUpdate(
+                activePlaybackUri = activeVideo.playbackUri,
+                activePositionMs = activeVideo.positionMs,
+                activeRequestId = activeVideo.playbackRequestId,
+                incomingPlaybackUri = video.playbackUri,
+                incomingPositionMs = video.positionMs,
+                incomingRequestId = video.playbackRequestId,
+                pendingSeekPositionMs = pendingCloudSeekPosition
+            )
         ) {
             val resumeAt = cloudPlaybackRecoveryPosition(
                 pendingSeekPositionMs = pendingCloudSeekPosition,
@@ -402,7 +526,7 @@ fun PlayerScreen(
                 playerPositionMs = safePosition()
             )
             activeVideo = video.copy(positionMs = resumeAt)
-            currentPosition = resumeAt
+            playerSeekEnforcementAttempts = 0
             pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
             player.setMediaItem(mediaItemFor(activeVideo), resumeAt)
             player.prepare()
@@ -435,6 +559,8 @@ fun PlayerScreen(
                     pendingCloudSeekPosition = NO_PENDING_CLOUD_SEEK
                     pendingCloudSeekStartedAt = 0
                     cloudRefreshAttempts = 0
+                    playerSeekEnforcementAttempts = 0
+                    lastReliablePosition = observedPosition
                 } else if (
                     shouldRetryCloudSeekAfterFallback(
                         pendingSeekPositionMs = pendingCloudSeekPosition,
@@ -445,6 +571,12 @@ fun PlayerScreen(
                     )
                 ) {
                     retryCloudPlaybackAt(pendingCloudSeekPosition)
+                } else if (
+                    pendingCloudSeekPosition < 0 ||
+                    abs(observedPosition - pendingCloudSeekPosition) <=
+                    CLOUD_SEEK_CONFIRM_TOLERANCE_MS
+                ) {
+                    lastReliablePosition = observedPosition
                 }
             }
             duration = maxOf(
@@ -517,57 +649,107 @@ fun PlayerScreen(
                     }
                 )
             }
-            .pointerInput(controlsLocked, gestureControl, controlsVisible) {
+            .pointerInput(controlsLocked, gestureControl, activeVideo.uri) {
                 if (controlsLocked || !gestureControl) return@pointerInput
+                var startX = 0f
+                var startY = 0f
+                var totalDragX = 0f
+                var totalDragY = 0f
                 var startValue = 0f
-                var side = GestureKind.BRIGHTNESS
-                var gestureAllowed = true
-                detectVerticalDragGestures(
+                var startPosition = 0L
+                var resolvedKind: GestureKind? = null
+                detectDragGestures(
                     onDragStart = { point ->
-                        gestureAllowed = !controlsVisible || point.y < size.height * 0.66f
-                        if (!gestureAllowed) {
-                            gestureKind = null
-                            return@detectVerticalDragGestures
-                        }
-                        side = if (point.x < size.width / 2f) {
-                            GestureKind.BRIGHTNESS
-                        } else {
-                            GestureKind.VOLUME
-                        }
-                        startValue = if (side == GestureKind.BRIGHTNESS) {
-                            activity.window.attributes.screenBrightness.takeIf { it >= 0f } ?: 0.5f
-                        } else {
-                            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() /
-                                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                        }
-                        gestureKind = side
-                        gestureValue = startValue
+                        startX = point.x
+                        startY = point.y
+                        totalDragX = 0f
+                        totalDragY = 0f
+                        startPosition = safePosition()
+                        gestureSeekPosition = startPosition
+                        gestureSeekDelta = 0
+                        resolvedKind = null
+                        gestureKind = null
                     },
-                    onVerticalDrag = { change, dragAmount ->
-                        if (!gestureAllowed) return@detectVerticalDragGestures
-                        change.consume()
-                        val delta = -dragAmount / size.height * 1.8f
-                        val next = (gestureValue + delta).coerceIn(0f, 1f)
-                        gestureValue = next
-                        if (side == GestureKind.BRIGHTNESS) {
-                            val params = activity.window.attributes
-                            params.screenBrightness = next.coerceAtLeast(0.02f)
-                            activity.window.attributes = params
-                        } else {
-                            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                            audioManager.setStreamVolume(
-                                AudioManager.STREAM_MUSIC,
-                                (max * next).toInt(),
-                                0
+                    onDrag = { change, dragAmount ->
+                        totalDragX += dragAmount.x
+                        totalDragY += dragAmount.y
+                        if (resolvedKind == null) {
+                            resolvedKind = classifyPlayerGesture(
+                                startX = startX,
+                                startY = startY,
+                                screenWidth = size.width.toFloat(),
+                                screenHeight = size.height.toFloat(),
+                                totalDragX = totalDragX,
+                                totalDragY = totalDragY
                             )
+                            resolvedKind?.let { kind ->
+                                startValue = when (kind) {
+                                    GestureKind.BRIGHTNESS ->
+                                        activity.window.attributes.screenBrightness
+                                            .takeIf { it >= 0f } ?: 0.5f
+                                    GestureKind.VOLUME ->
+                                        audioManager.getStreamVolume(
+                                            AudioManager.STREAM_MUSIC
+                                        ).toFloat() /
+                                            audioManager.getStreamMaxVolume(
+                                                AudioManager.STREAM_MUSIC
+                                            ).coerceAtLeast(1)
+                                    GestureKind.SEEK ->
+                                        startPosition.toFloat() /
+                                            safeDuration().coerceAtLeast(1).toFloat()
+                                }
+                                gestureKind = kind
+                                gestureValue = startValue
+                            }
+                        }
+                        val kind = resolvedKind ?: return@detectDragGestures
+                        change.consume()
+                        when (kind) {
+                            GestureKind.SEEK -> {
+                                val target = gestureSeekTarget(
+                                    startPositionMs = startPosition,
+                                    totalDragX = totalDragX,
+                                    screenWidth = size.width.toFloat(),
+                                    durationMs = safeDuration()
+                                )
+                                gestureSeekPosition = target
+                                gestureSeekDelta = target - startPosition
+                                gestureValue = target.toFloat() /
+                                    safeDuration().coerceAtLeast(1).toFloat()
+                            }
+                            GestureKind.BRIGHTNESS, GestureKind.VOLUME -> {
+                                val next = verticalGestureValue(
+                                    startValue = startValue,
+                                    totalDragY = totalDragY,
+                                    screenHeight = size.height.toFloat()
+                                )
+                                gestureValue = next
+                                if (kind == GestureKind.BRIGHTNESS) {
+                                    val params = activity.window.attributes
+                                    params.screenBrightness = next.coerceAtLeast(0.02f)
+                                    activity.window.attributes = params
+                                } else {
+                                    val max = audioManager.getStreamMaxVolume(
+                                        AudioManager.STREAM_MUSIC
+                                    )
+                                    audioManager.setStreamVolume(
+                                        AudioManager.STREAM_MUSIC,
+                                        (max * next).toInt(),
+                                        0
+                                    )
+                                }
+                            }
                         }
                     },
                     onDragEnd = {
-                        gestureAllowed = true
+                        if (resolvedKind == GestureKind.SEEK) {
+                            seekToPosition(gestureSeekPosition)
+                        }
+                        resolvedKind = null
                         gestureKind = null
                     },
                     onDragCancel = {
-                        gestureAllowed = true
+                        resolvedKind = null
                         gestureKind = null
                     }
                 )
@@ -593,22 +775,39 @@ fun PlayerScreen(
                     modifier = Modifier.padding(20.dp)
                 ) {
                     Icon(
-                        if (gestureKind == GestureKind.BRIGHTNESS) {
-                            Icons.Rounded.Brightness6
-                        } else {
-                            Icons.AutoMirrored.Rounded.VolumeUp
+                        when (gestureKind) {
+                            GestureKind.BRIGHTNESS -> Icons.Rounded.Brightness6
+                            GestureKind.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
+                            GestureKind.SEEK -> if (gestureSeekDelta >= 0) {
+                                Icons.Rounded.FastForward
+                            } else {
+                                Icons.Rounded.FastRewind
+                            }
+                            null -> Icons.Rounded.PlayArrow
                         },
                         contentDescription = null,
                         tint = Color.White,
                         modifier = Modifier.size(34.dp)
                     )
                     Text(
-                        "${(gestureValue * 100).toInt()}%",
+                        if (gestureKind == GestureKind.SEEK) {
+                            "${formatDuration(gestureSeekPosition)} / ${formatDuration(duration)}"
+                        } else {
+                            "${(gestureValue * 100).toInt()}%"
+                        },
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 20.sp,
+                        fontSize = if (gestureKind == GestureKind.SEEK) 18.sp else 20.sp,
                         modifier = Modifier.padding(top = 8.dp)
                     )
+                    if (gestureKind == GestureKind.SEEK) {
+                        Text(
+                            gestureSeekDeltaLabel(gestureSeekDelta),
+                            color = Color.White.copy(alpha = 0.76f),
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                    }
                     Box(
                         Modifier.fillMaxWidth().height(6.dp).padding(top = 2.dp)
                             .clip(CircleShape).background(Color.White.copy(alpha = 0.25f))
@@ -1168,6 +1367,45 @@ internal fun cloudPlaybackRecoveryPosition(
     maxOf(uiPositionMs, playerPositionMs, 0)
 }
 
+internal fun usesRemoteCloudStreaming(video: VideoItem): Boolean {
+    if (video.sourceType != VideoSourceType.BAIDU_NETDISK) return false
+    val playbackUri = video.playbackUri?.trim().orEmpty()
+    return playbackUri.startsWith("http://", ignoreCase = true) ||
+        playbackUri.startsWith("https://", ignoreCase = true)
+}
+
+internal fun initialRemoteSeekPosition(video: VideoItem): Long =
+    if (
+        usesRemoteCloudStreaming(video) &&
+        video.positionMs > 0
+    ) {
+        video.positionMs
+    } else {
+        NO_PENDING_CLOUD_SEEK
+    }
+
+internal fun playbackPositionForPersistence(
+    requiresRemoteSeekConfirmation: Boolean,
+    pendingSeekPositionMs: Long,
+    playerPositionMs: Long,
+    lastReliablePositionMs: Long
+): Long {
+    val observedPosition = playerPositionMs
+        .takeIf { it >= 0 }
+        ?: lastReliablePositionMs.coerceAtLeast(0)
+    if (!requiresRemoteSeekConfirmation || pendingSeekPositionMs < 0) {
+        return observedPosition
+    }
+    return if (
+        abs(observedPosition - pendingSeekPositionMs) >
+        CLOUD_SEEK_CONFIRM_TOLERANCE_MS
+    ) {
+        lastReliablePositionMs.coerceAtLeast(0)
+    } else {
+        observedPosition
+    }
+}
+
 internal fun cloudSeekHasSettled(
     pendingSeekPositionMs: Long,
     observedPositionMs: Long,
@@ -1176,6 +1414,25 @@ internal fun cloudSeekHasSettled(
     if (pendingSeekPositionMs < 0 || !playbackReady) return false
     val advance = observedPositionMs - pendingSeekPositionMs
     return advance in CLOUD_SEEK_CONFIRM_ADVANCE_MS..CLOUD_SEEK_CONFIRM_WINDOW_MS
+}
+
+internal fun shouldApplyCloudPlaybackUpdate(
+    activePlaybackUri: String?,
+    activePositionMs: Long,
+    activeRequestId: Long,
+    incomingPlaybackUri: String?,
+    incomingPositionMs: Long,
+    incomingRequestId: Long,
+    pendingSeekPositionMs: Long
+): Boolean {
+    if (incomingPlaybackUri.isNullOrBlank()) return false
+    if (incomingPlaybackUri != activePlaybackUri) return true
+    return pendingSeekPositionMs >= 0 &&
+        incomingPositionMs == pendingSeekPositionMs &&
+        (
+            incomingRequestId != activeRequestId ||
+                incomingPositionMs != activePositionMs
+        )
 }
 
 internal fun shouldRetryCloudSeekAfterFallback(
@@ -1188,6 +1445,60 @@ internal fun shouldRetryCloudSeekAfterFallback(
     elapsedSinceSeekMs >= CLOUD_SEEK_FALLBACK_GRACE_MS &&
     abs(observedPositionMs - pendingSeekPositionMs) >
     CLOUD_SEEK_CONFIRM_TOLERANCE_MS
+
+internal fun classifyPlayerGesture(
+    startX: Float,
+    startY: Float,
+    screenWidth: Float,
+    screenHeight: Float,
+    totalDragX: Float,
+    totalDragY: Float
+): GestureKind? {
+    if (screenWidth <= 0f || screenHeight <= 0f) return null
+    val horizontal = abs(totalDragX)
+    val vertical = abs(totalDragY)
+    if (
+        startY >= screenHeight * SEEK_GESTURE_START_Y_FRACTION &&
+        horizontal > vertical * GESTURE_DIRECTION_LOCK_RATIO
+    ) {
+        return GestureKind.SEEK
+    }
+    if (vertical > horizontal * GESTURE_DIRECTION_LOCK_RATIO) {
+        return if (startX < screenWidth / 2f) {
+            GestureKind.BRIGHTNESS
+        } else {
+            GestureKind.VOLUME
+        }
+    }
+    return null
+}
+
+internal fun gestureSeekTarget(
+    startPositionMs: Long,
+    totalDragX: Float,
+    screenWidth: Float,
+    durationMs: Long
+): Long {
+    if (durationMs <= 0 || screenWidth <= 0f) return startPositionMs.coerceAtLeast(0)
+    val delta = durationMs.toDouble() * totalDragX.toDouble() / screenWidth.toDouble()
+    return (startPositionMs + delta.roundToLong()).coerceIn(0, durationMs)
+}
+
+internal fun verticalGestureValue(
+    startValue: Float,
+    totalDragY: Float,
+    screenHeight: Float
+): Float {
+    if (screenHeight <= 0f) return startValue.coerceIn(0f, 1f)
+    return (startValue - totalDragY / screenHeight * VERTICAL_GESTURE_SENSITIVITY)
+        .coerceIn(0f, 1f)
+}
+
+private fun gestureSeekDeltaLabel(deltaMs: Long): String = when {
+    deltaMs > 0 -> "快进 +${formatDuration(deltaMs)}"
+    deltaMs < 0 -> "快退 -${formatDuration(abs(deltaMs))}"
+    else -> "保持当前位置"
+}
 
 private fun videoMimeType(video: VideoItem): String? =
     if (video.title.substringAfterLast('.', "").equals("ts", ignoreCase = true) ||
@@ -1216,5 +1527,11 @@ private const val CLOUD_SEEK_CONFIRM_TOLERANCE_MS = 4_000L
 private const val CLOUD_SEEK_CONFIRM_ADVANCE_MS = 2_000L
 private const val CLOUD_SEEK_CONFIRM_WINDOW_MS = 10_000L
 private const val CLOUD_SEEK_FALLBACK_GRACE_MS = 2_500L
+private const val MAX_CLOUD_SEEK_RECOVERY_ATTEMPTS = 2
+private const val MAX_PLAYER_SEEK_ENFORCEMENT_ATTEMPTS = 3
+private const val SEEK_GESTURE_START_Y_FRACTION = 0.5f
+private const val GESTURE_DIRECTION_LOCK_RATIO = 1.2f
+private const val VERTICAL_GESTURE_SENSITIVITY = 1.8f
+private const val PLAYER_LOG_TAG = "SweetVideoPlayer"
 
-private enum class GestureKind { BRIGHTNESS, VOLUME }
+internal enum class GestureKind { BRIGHTNESS, VOLUME, SEEK }
