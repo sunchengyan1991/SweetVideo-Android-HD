@@ -1,7 +1,9 @@
 package cn.yebing.sweetvideo.android.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoItemTest {
@@ -36,5 +38,30 @@ class VideoItemTest {
         assertEquals("720P", normalizeResolutionTag("1280 x 720"))
         assertEquals("1080P", normalizeResolutionTag("1920×1080"))
         assertNull(normalizeResolutionTag(null))
+    }
+
+    @Test
+    fun cloudVideoCanUseResolutionEmbeddedInItsFileName() {
+        val video = VideoItem(
+            uri = "baidupan://file/1",
+            title = "英语课程_1080P.mp4",
+            sourceType = VideoSourceType.BAIDU_NETDISK
+        )
+
+        assertEquals("1080P", video.resolutionTag)
+    }
+
+    @Test
+    fun audioFormatsAreRecognizedWithoutInventingAResolution() {
+        val audio = VideoItem(
+            uri = "baidupan://file/2",
+            title = "听力训练.flac",
+            sourceType = VideoSourceType.BAIDU_NETDISK
+        )
+        val video = audio.copy(title = "听力训练.mp4")
+
+        assertTrue(audio.isAudioItem)
+        assertNull(audio.resolutionTag)
+        assertFalse(video.isAudioItem)
     }
 }

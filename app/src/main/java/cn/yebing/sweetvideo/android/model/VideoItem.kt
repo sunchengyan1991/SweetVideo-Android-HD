@@ -20,8 +20,10 @@ data class VideoItem(
     val remoteFileId: Long? = null,
     val remotePath: String? = null,
     val thumbnailUrl: String? = null,
+    val thumbnailSourceUri: String? = null,
     val resolutionHint: String? = null,
-    val playbackUri: String? = null
+    val playbackUri: String? = null,
+    val playbackRequestId: Long = 0
 ) {
     val progress: Float
         get() = if (durationMs > 0) {
@@ -34,7 +36,19 @@ data class VideoItem(
         get() = formatDuration(durationMs)
 
     val resolutionTag: String?
-        get() = normalizeResolutionTag(resolutionHint) ?: resolutionTagFor(width, height)
+        get() = normalizeResolutionTag(resolutionHint)
+            ?: resolutionTagFor(width, height)
+            ?: if (sourceType == VideoSourceType.BAIDU_NETDISK && !isAudioItem) {
+                normalizeResolutionTag(title)
+            } else {
+                null
+            }
+
+    val isAudioItem: Boolean
+        get() = sequenceOf(title, remotePath, uri)
+            .filterNotNull()
+            .map { it.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) }
+            .any { it in AUDIO_EXTENSIONS }
 
     val sizeText: String
         get() = when {
@@ -91,6 +105,10 @@ fun resolutionTagFor(width: Int, height: Int): String? {
 
 private val RESOLUTION_PAIR_PATTERN = Regex("""(\d{2,5})\s*[xX×*]\s*(\d{2,5})""")
 private val RESOLUTION_HEIGHT_PATTERN = Regex("""(?:^|[^\d])(\d{3,4})\s*P(?:[^\d]|$)""")
+private val AUDIO_EXTENSIONS = setOf(
+    "mp3", "m4a", "aac", "flac", "wav", "ogg", "oga", "opus",
+    "amr", "3ga", "ac3", "ec3"
+)
 
 enum class VideoSourceType {
     LOCAL,

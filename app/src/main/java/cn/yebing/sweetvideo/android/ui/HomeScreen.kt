@@ -35,6 +35,8 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -128,6 +130,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -139,8 +143,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -155,6 +164,9 @@ import cn.yebing.sweetvideo.android.BuildConfig
 import cn.yebing.sweetvideo.android.R
 import cn.yebing.sweetvideo.android.SortMode
 import cn.yebing.sweetvideo.android.SweetVideoUiState
+import cn.yebing.sweetvideo.android.buildFolderSidebarData
+import cn.yebing.sweetvideo.android.calculateFolderVideoCounts
+import cn.yebing.sweetvideo.android.expandedFolderPathIds
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
 import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
@@ -168,9 +180,12 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Date
 import java.util.Locale
 
@@ -222,7 +237,30 @@ fun HomeScreen(
     onShowHomeFolderChange: (Boolean) -> Unit,
     onCacheConcurrencyChange: (Int) -> Unit
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val focusManager = LocalFocusManager.current
+    var searchFocused by remember { mutableStateOf(false) }
+    var searchBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
+    BoxWithConstraints(
+        Modifier.fillMaxSize()
+            .pointerInput(searchFocused, searchBoundsInRoot) {
+                if (!searchFocused) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial
+                    )
+                    if (
+                        shouldDismissSearchFocus(
+                            searchFocused = searchFocused,
+                            searchBounds = searchBoundsInRoot,
+                            tapPosition = down.position
+                        )
+                    ) {
+                        focusManager.clearFocus(force = true)
+                    }
+                }
+            }
+    ) {
         val permanentSidebar = maxWidth >= 720.dp && maxWidth > maxHeight
         val compactLandscape = permanentSidebar
         val portraitMode = maxHeight >= maxWidth
@@ -243,16 +281,29 @@ fun HomeScreen(
         var confirmBatchRemove by remember { mutableStateOf(false) }
         val closeDrawer = { drawerOpen = false }
         val openImportOptions = { importOptionsOpen = true }
-        val returnFolderId = state.folderTabs.firstOrNull()?.id ?: HOME_FOLDER_ID
-        val selectedParentFolderId = if (state.section == HomeSection.LIBRARY) {
-            state.selectedParentFolderId
-        } else {
-            null
+        val returnFolderId = remember(
+            state.folders,
+            state.videos,
+            state.showHomeFolder,
+            state.folderSortMode,
+            state.folderAscending
+        ) {
+            state.folderTabs.firstOrNull()?.id ?: HOME_FOLDER_ID
+        }
+        val selectedParentFolderId = remember(
+            state.section,
+            state.folders,
+            state.selectedFolderId
+        ) {
+            if (state.section == HomeSection.LIBRARY) {
+                state.selectedParentFolderId
+            } else {
+                null
+            }
         }
         val backgroundBlur by animateDpAsState(
             targetValue = when {
-                videoForActions != null -> 14.dp
-                drawerOpen && !permanentSidebar -> 10.dp
+                videoForActions != null -> 8.dp
                 else -> 0.dp
             },
             animationSpec = tween(240, easing = FastOutSlowInEasing),
@@ -336,6 +387,9 @@ fun HomeScreen(
                 onRemoveOfflineCaches = onRemoveOfflineCaches,
                 compactLandscape = compactLandscape,
                 portraitMode = portraitMode,
+                searchFocused = searchFocused,
+                onSearchFocusChange = { searchFocused = it },
+                onSearchBoundsChange = { searchBoundsInRoot = it },
                 modifier = Modifier.weight(1f)
             )
         }
@@ -904,7 +958,8 @@ private fun VideoActionPreview(
     Column {
         VideoThumbnail(
             video,
-            Modifier.fillMaxWidth().height(180.dp)
+            Modifier.fillMaxWidth().height(180.dp),
+            cachedPlaybackUri = cacheStatus?.localPlaybackUri
         )
         Text(
             video.title,
@@ -1261,6 +1316,36 @@ private fun SweetSideBar(
     onFolderSort: (FolderSortMode) -> Unit
 ) {
     var folderSortMenu by remember { mutableStateOf(false) }
+    var expandedFolderIds by remember { mutableStateOf(emptySet<String>()) }
+    var previousSelectedFolderId by remember { mutableStateOf(state.selectedFolderId) }
+    LaunchedEffect(state.selectedFolderId) {
+        if (state.selectedFolderId != previousSelectedFolderId) {
+            expandedFolderIds = if (state.selectedFolderId == HOME_FOLDER_ID) {
+                emptySet()
+            } else {
+                expandedFolderPathIds(
+                    folders = state.folders,
+                    selectedFolderId = state.selectedFolderId
+                )
+            }
+            previousSelectedFolderId = state.selectedFolderId
+        }
+    }
+    val folderData = remember(
+        state.folders,
+        state.videos,
+        state.folderSortMode,
+        state.folderAscending,
+        expandedFolderIds
+    ) {
+        buildFolderSidebarData(
+            folders = state.folders,
+            videos = state.videos,
+            sortMode = state.folderSortMode,
+            ascending = state.folderAscending,
+            expandedFolderIds = expandedFolderIds
+        )
+    }
     val darkSurface = state.darkTheme ?: isSystemInDarkTheme()
     val overlaySidebar = !compactTop
     val sidebarBackground = if (darkSurface) {
@@ -1410,21 +1495,30 @@ private fun SweetSideBar(
                     SidebarItem(
                         icon = Icons.Rounded.VideoLibrary,
                         label = "首页",
-                        trailing = "${state.videoCount(HOME_FOLDER_ID)}",
+                        trailing = "${folderData.videoCounts[HOME_FOLDER_ID] ?: 0}",
                         selected = state.section == HomeSection.LIBRARY &&
                             state.selectedFolderId == HOME_FOLDER_ID,
-                        onClick = { onSelectFolder(HOME_FOLDER_ID) }
+                        onClick = {
+                            expandedFolderIds = emptySet()
+                            onSelectFolder(HOME_FOLDER_ID)
+                        }
                     )
                 }
-                state.folderTree.forEach { entry ->
+                folderData.tree.forEach { entry ->
                     SidebarItem(
                         icon = Icons.Rounded.Folder,
                         label = entry.folder.name,
-                        trailing = "${state.videoCount(entry.folder.id)}",
+                        trailing = "${folderData.videoCounts[entry.folder.id] ?: 0}",
                         hierarchyDepth = entry.depth,
                         selected = state.section == HomeSection.LIBRARY &&
                             state.selectedFolderId == entry.folder.id,
-                        onClick = { onSelectFolder(entry.folder.id) },
+                        onClick = {
+                            expandedFolderIds = expandedFolderPathIds(
+                                folders = state.folders,
+                                selectedFolderId = entry.folder.id
+                            )
+                            onSelectFolder(entry.folder.id)
+                        },
                         onLongClick = { onFolderLongPress(entry.folder) }
                     )
                 }
@@ -1603,6 +1697,9 @@ private fun MainPane(
     onRemoveOfflineCaches: (Collection<String>) -> Unit,
     compactLandscape: Boolean,
     portraitMode: Boolean,
+    searchFocused: Boolean,
+    onSearchFocusChange: (Boolean) -> Unit,
+    onSearchBoundsChange: (Rect) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -1611,7 +1708,15 @@ private fun MainPane(
     } else {
         0.dp
     }
-    val returnFolderId = state.folderTabs.firstOrNull()?.id ?: HOME_FOLDER_ID
+    val returnFolderId = remember(
+        state.folders,
+        state.videos,
+        state.showHomeFolder,
+        state.folderSortMode,
+        state.folderAscending
+    ) {
+        state.folderTabs.firstOrNull()?.id ?: HOME_FOLDER_ID
+    }
     val visibleVideos = remember(
         state.videos,
         state.folders,
@@ -1747,6 +1852,9 @@ private fun MainPane(
                                         portraitMode = portraitMode,
                                         onOpenMenu = onOpenMenu,
                                         onSearchChange = onSearchChange,
+                                        searchFocused = searchFocused,
+                                        onSearchFocusChange = onSearchFocusChange,
+                                        onSearchBoundsChange = onSearchBoundsChange,
                                         onSort = onSort
                                     )
                                     if (section == HomeSection.LIBRARY) {
@@ -1837,12 +1945,21 @@ private fun FolderTabs(
     onSelectFolder: (String) -> Unit,
     onFolderLongPress: (LibraryFolder) -> Unit
 ) {
+    val tabs = remember(
+        state.folders,
+        state.videos,
+        state.showHomeFolder,
+        state.folderSortMode,
+        state.folderAscending
+    ) {
+        state.folderTabs
+    }
     LazyRow(
         contentPadding = PaddingValues(horizontal = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)
     ) {
-        items(state.folderTabs, key = { it.id }) { folder ->
+        items(tabs, key = { it.id }) { folder ->
             val selected = state.selectedRootFolderId == folder.id
             val backgroundColor by animateColorAsState(
                 targetValue = if (selected) {
@@ -1937,10 +2054,12 @@ private fun SweetToolbar(
     portraitMode: Boolean,
     onOpenMenu: () -> Unit,
     onSearchChange: (String) -> Unit,
+    searchFocused: Boolean,
+    onSearchFocusChange: (Boolean) -> Unit,
+    onSearchBoundsChange: (Rect) -> Unit,
     onSort: (SortMode) -> Unit
 ) {
     var sortMenu by remember { mutableStateOf(false) }
-    var searchFocused by remember { mutableStateOf(false) }
     val showSideButtons = !portraitMode || !searchFocused
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1955,7 +2074,7 @@ private fun SweetToolbar(
     ) {
         if (showMenu) {
             ToolbarControlSlot(
-            visible = showMenu && showSideButtons,
+                visible = showMenu && showSideButtons,
                 alignStart = true
             ) {
                 RoundToolbarButton(Icons.Rounded.Menu, "菜单", onOpenMenu)
@@ -1971,12 +2090,16 @@ private fun SweetToolbar(
                 value = state.search,
                 onValueChange = onSearchChange,
                 singleLine = true,
-                modifier = Modifier.fillMaxSize().onFocusChanged { focusState ->
-                    if (searchFocused != focusState.isFocused) {
-                        searchFocused = focusState.isFocused
-                        if (focusState.isFocused) sortMenu = false
+                modifier = Modifier.fillMaxSize()
+                    .onGloballyPositioned { coordinates ->
+                        onSearchBoundsChange(coordinates.boundsInRoot())
                     }
-                },
+                    .onFocusChanged { focusState ->
+                        if (searchFocused != focusState.isFocused) {
+                            onSearchFocusChange(focusState.isFocused)
+                            if (focusState.isFocused) sortMenu = false
+                        }
+                    },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(
                     color = MaterialTheme.colorScheme.onSurface
                 ),
@@ -2138,7 +2261,8 @@ private fun LibraryContent(
             state.currentSubfolders
         }
         val subfolderVideoCounts = remember(state.folders, state.videos, subfolders) {
-            subfolders.associate { it.id to state.videoCount(it.id) }
+            val counts = calculateFolderVideoCounts(state.folders, state.videos)
+            subfolders.associate { it.id to (counts[it.id] ?: 0) }
         }
         val displayedVideos = if (showFolderContext && subfolders.isNotEmpty()) {
             emptyList()
@@ -2802,7 +2926,8 @@ private fun DenseVideoItem(
             Box {
                 VideoThumbnail(
                     video,
-                    Modifier.size(width = thumbnailWidth, height = thumbnailHeight)
+                    Modifier.size(width = thumbnailWidth, height = thumbnailHeight),
+                    cachedPlaybackUri = cacheStatus?.localPlaybackUri
                 )
                 if (selected) {
                     Icon(
@@ -2933,66 +3058,67 @@ private fun VideoThumbnail(
     modifier: Modifier = Modifier,
     shape: RoundedCornerShape = RoundedCornerShape(12.dp),
     placeholderColor: Color = Color(0xFF111111),
-    showPlayIcon: Boolean = true
+    showPlayIcon: Boolean = true,
+    cachedPlaybackUri: String? = null
 ) {
     val context = LocalContext.current
-    val cacheKey = "${video.uri}|${video.thumbnailUrl.orEmpty()}"
+    val isAudio = video.isAudioItem
+    val videoSources = remember(
+        video.uri,
+        video.sourceType,
+        video.thumbnailSourceUri,
+        video.playbackUri,
+        cachedPlaybackUri,
+        isAudio
+    ) {
+        if (isAudio) emptyList() else thumbnailVideoSources(video, cachedPlaybackUri)
+    }
+    val cacheKey = remember(video.uri, video.thumbnailUrl, videoSources) {
+        buildString {
+            append(video.uri)
+            append('|')
+            append(video.thumbnailUrl.orEmpty())
+            videoSources.forEach {
+                append('|')
+                append(it)
+            }
+        }
+    }
     var thumbnail by remember(cacheKey) {
         mutableStateOf(ThumbnailMemoryCache.get(cacheKey))
     }
-    LaunchedEffect(video.uri, video.thumbnailUrl) {
+    LaunchedEffect(cacheKey) {
         ThumbnailMemoryCache.get(cacheKey)?.let {
             thumbnail = it
             return@LaunchedEffect
         }
         thumbnail = withContext(Dispatchers.IO) {
             ThumbnailDecodeSemaphore.withPermit decode@{
+                val diskFile = thumbnailDiskCacheFile(context.cacheDir, video.uri)
+                decodeSampledBitmapFile(
+                    diskFile,
+                    THUMBNAIL_WIDTH,
+                    THUMBNAIL_HEIGHT
+                )?.let { return@decode it }
                 video.thumbnailUrl?.let { value ->
-                    runCatching {
-                        val connection = URL(value).openConnection() as HttpURLConnection
-                        try {
-                            connection.connectTimeout = 10_000
-                            connection.readTimeout = 15_000
-                            connection.setRequestProperty("User-Agent", "pan.baidu.com")
-                            val bytes = connection.inputStream.use {
-                                val output = ByteArrayOutputStream()
-                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                var remaining = MAX_THUMBNAIL_DOWNLOAD_BYTES
-                                while (remaining > 0) {
-                                    val count = it.read(buffer, 0, minOf(buffer.size, remaining))
-                                    if (count < 0) break
-                                    output.write(buffer, 0, count)
-                                    remaining -= count
-                                }
-                                output.toByteArray()
-                            }
-                            decodeSampledBitmap(bytes, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
-                        } finally {
-                            connection.disconnect()
-                        }
-                    }.getOrNull()?.let { return@decode it }
-                }
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(context, Uri.parse(video.uri))
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(
-                            1_000_000,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    downloadThumbnail(value)?.let { bytes ->
+                        decodeSampledBitmap(
+                            bytes,
                             THUMBNAIL_WIDTH,
                             THUMBNAIL_HEIGHT
                         )
-                    } else {
-                        retriever.getFrameAtTime(
-                            1_000_000,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                        )?.scaledToFit(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+                    }?.let { bitmap ->
+                        writeThumbnailDiskCache(diskFile, bitmap)
+                        return@decode bitmap
                     }
-                } catch (_: Exception) {
-                    null
-                } finally {
-                    runCatching { retriever.release() }
                 }
+                videoSources.forEach { source ->
+                    decodeVideoFrame(context, source)?.let { bitmap ->
+                        writeThumbnailDiskCache(diskFile, bitmap)
+                        return@decode bitmap
+                    }
+                }
+                null
             }
         }
         thumbnail?.let { ThumbnailMemoryCache.put(cacheKey, it) }
@@ -3008,6 +3134,13 @@ private fun VideoThumbnail(
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
+            )
+        } else if (isAudio) {
+            Icon(
+                Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.82f),
+                modifier = Modifier.size(38.dp)
             )
         } else if (showPlayIcon) {
             Icon(
@@ -3029,17 +3162,151 @@ private val ThumbnailDecodeSemaphore = Semaphore(2)
 private const val THUMBNAIL_WIDTH = 384
 private const val THUMBNAIL_HEIGHT = 216
 private const val MAX_THUMBNAIL_DOWNLOAD_BYTES = 5 * 1024 * 1024
+private const val THUMBNAIL_CACHE_DIRECTORY = "video_thumbnails"
+private const val THUMBNAIL_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+
+internal fun shouldDismissSearchFocus(
+    searchFocused: Boolean,
+    searchBounds: Rect?,
+    tapPosition: Offset
+): Boolean = searchFocused &&
+    searchBounds != null &&
+    !searchBounds.contains(tapPosition)
+
+internal fun thumbnailVideoSources(
+    video: VideoItem,
+    cachedPlaybackUri: String?
+): List<String> = buildList {
+    fun addIfUsable(value: String?) {
+        val source = value?.takeIf(String::isNotBlank) ?: return
+        if (!source.startsWith("baidupan://") && source !in this) add(source)
+    }
+    addIfUsable(cachedPlaybackUri)
+    addIfUsable(video.thumbnailSourceUri)
+    addIfUsable(video.playbackUri)
+    if (video.sourceType == VideoSourceType.LOCAL) addIfUsable(video.uri)
+}
+
+private fun downloadThumbnail(value: String): ByteArray? = runCatching {
+    val connection = URL(value).openConnection() as HttpURLConnection
+    try {
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 15_000
+        connection.instanceFollowRedirects = true
+        connection.setRequestProperty("User-Agent", THUMBNAIL_USER_AGENT)
+        connection.setRequestProperty("Referer", "https://pan.baidu.com/")
+        if (connection.responseCode !in 200..299) return@runCatching null
+        connection.inputStream.use {
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var remaining = MAX_THUMBNAIL_DOWNLOAD_BYTES
+            while (remaining > 0) {
+                val count = it.read(buffer, 0, minOf(buffer.size, remaining))
+                if (count < 0) break
+                output.write(buffer, 0, count)
+                remaining -= count
+            }
+            output.toByteArray().takeIf(ByteArray::isNotEmpty)
+        }
+    } finally {
+        connection.disconnect()
+    }
+}.getOrNull()
+
+private fun decodeVideoFrame(context: android.content.Context, source: String): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        val uri = Uri.parse(source)
+        when (uri.scheme?.lowercase(Locale.ROOT)) {
+            "http", "https" -> retriever.setDataSource(
+                source,
+                mapOf(
+                    "User-Agent" to THUMBNAIL_USER_AGENT,
+                    "Referer" to "https://pan.baidu.com/"
+                )
+            )
+            "file" -> retriever.setDataSource(uri.path ?: source)
+            null, "" -> retriever.setDataSource(source)
+            else -> retriever.setDataSource(context, uri)
+        }
+        var frame: Bitmap? = null
+        for (timeUs in THUMBNAIL_FRAME_TIMES_US) {
+            frame = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        THUMBNAIL_WIDTH,
+                        THUMBNAIL_HEIGHT
+                    )
+                } else {
+                    retriever.getFrameAtTime(
+                        timeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )?.scaledToFit(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+                }
+            }.getOrNull()
+            if (frame != null) break
+        }
+        frame
+    } catch (_: Exception) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+private val THUMBNAIL_FRAME_TIMES_US = longArrayOf(1_000_000L, 500_000L, 0L)
+
+private fun thumbnailDiskCacheFile(cacheDir: File, videoUri: String): File {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(videoUri.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    return File(File(cacheDir, THUMBNAIL_CACHE_DIRECTORY), "$digest.jpg")
+}
+
+private fun writeThumbnailDiskCache(destination: File, bitmap: Bitmap) {
+    runCatching {
+        destination.parentFile?.mkdirs()
+        val temporary = File(destination.parentFile, "${destination.name}.tmp")
+        FileOutputStream(temporary).use { output ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, output)
+        }
+        if (!temporary.renameTo(destination)) {
+            temporary.copyTo(destination, overwrite = true)
+            temporary.delete()
+        }
+    }
+}
+
+private fun decodeSampledBitmapFile(
+    file: File,
+    targetWidth: Int,
+    targetHeight: Int
+): Bitmap? {
+    if (!file.isFile || file.length() <= 0) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        file.delete()
+        return null
+    }
+    val sample = bitmapSampleSize(bounds.outWidth, bounds.outHeight, targetWidth, targetHeight)
+    return BitmapFactory.decodeFile(
+        file.absolutePath,
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+    )?.scaledToFit(targetWidth, targetHeight)
+}
 
 private fun decodeSampledBitmap(bytes: ByteArray, targetWidth: Int, targetHeight: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    var sample = 1
-    while (
-        bounds.outWidth / (sample * 2) >= targetWidth &&
-        bounds.outHeight / (sample * 2) >= targetHeight
-    ) {
-        sample *= 2
-    }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sample = bitmapSampleSize(bounds.outWidth, bounds.outHeight, targetWidth, targetHeight)
     return BitmapFactory.decodeByteArray(
         bytes,
         0,
@@ -3049,6 +3316,22 @@ private fun decodeSampledBitmap(bytes: ByteArray, targetWidth: Int, targetHeight
             inPreferredConfig = Bitmap.Config.RGB_565
         }
     )?.scaledToFit(targetWidth, targetHeight)
+}
+
+private fun bitmapSampleSize(
+    width: Int,
+    height: Int,
+    targetWidth: Int,
+    targetHeight: Int
+): Int {
+    var sample = 1
+    while (
+        width / (sample * 2) >= targetWidth &&
+        height / (sample * 2) >= targetHeight
+    ) {
+        sample *= 2
+    }
+    return sample
 }
 
 private fun Bitmap.scaledToFit(targetWidth: Int, targetHeight: Int): Bitmap {
@@ -3271,13 +3554,17 @@ private fun CacheFilesContent(
     onCancel: (Collection<String>) -> Unit,
     onCacheConcurrencyChange: (Int) -> Unit
 ) {
-    val cachedVideos = state.videos.filter { video ->
-        state.offlineCacheStatuses[video.uri]?.state == OfflineCacheState.CACHED
+    val cachedVideos = remember(state.videos, state.offlineCacheStatuses) {
+        state.videos.filter { video ->
+            state.offlineCacheStatuses[video.uri]?.state == OfflineCacheState.CACHED
+        }
     }
-    val activeVideos = state.videos.filter { video ->
-        state.offlineCacheStatuses[video.uri]?.state?.let {
-            it != OfflineCacheState.CACHED
-        } == true
+    val activeVideos = remember(state.videos, state.offlineCacheStatuses) {
+        state.videos.filter { video ->
+            state.offlineCacheStatuses[video.uri]?.state?.let {
+                it != OfflineCacheState.CACHED
+            } == true
+        }
     }
     var tab by remember { mutableStateOf(CacheFilesTab.COMPLETED) }
     val visibleVideos = if (tab == CacheFilesTab.COMPLETED) cachedVideos else activeVideos

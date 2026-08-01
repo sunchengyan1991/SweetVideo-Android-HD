@@ -1,5 +1,7 @@
 package cn.yebing.sweetvideo.android.ui
 
+import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -74,6 +76,168 @@ class PlayerSeekRecoveryTest {
                 pendingSeekPositionMs = 420_000L,
                 observedPositionMs = 423_000L,
                 playbackReady = true
+            )
+        )
+    }
+
+    @Test
+    fun sameRemoteUrlIsReloadedWhenItCarriesThePendingSeekPosition() {
+        assertEquals(
+            true,
+            shouldApplyCloudPlaybackUpdate(
+                activePlaybackUri = "https://d.pcs.baidu.com/file/42",
+                activePositionMs = 0,
+                activeRequestId = 0,
+                incomingPlaybackUri = "https://d.pcs.baidu.com/file/42",
+                incomingPositionMs = 420_000L,
+                incomingRequestId = 1,
+                pendingSeekPositionMs = 420_000L
+            )
+        )
+    }
+
+    @Test
+    fun sameCachedUriIsReloadedWhenItCarriesThePendingSeekPosition() {
+        assertEquals(
+            true,
+            shouldApplyCloudPlaybackUpdate(
+                activePlaybackUri = "file:///data/user/0/cache/lesson.mp4",
+                activePositionMs = 0,
+                activeRequestId = 0,
+                incomingPlaybackUri = "file:///data/user/0/cache/lesson.mp4",
+                incomingPositionMs = 120_000L,
+                incomingRequestId = 1,
+                pendingSeekPositionMs = 120_000L
+            )
+        )
+    }
+
+    @Test
+    fun retryRequestReloadsEvenWhenUriAndSavedPositionAreUnchanged() {
+        assertEquals(
+            true,
+            shouldApplyCloudPlaybackUpdate(
+                activePlaybackUri = "https://d.pcs.baidu.com/file/42",
+                activePositionMs = 420_000L,
+                activeRequestId = 0,
+                incomingPlaybackUri = "https://d.pcs.baidu.com/file/42",
+                incomingPositionMs = 420_000L,
+                incomingRequestId = 1,
+                pendingSeekPositionMs = 420_000L
+            )
+        )
+    }
+
+    @Test
+    fun unchangedPlaybackSourceDoesNotReloadWithoutPendingSeek() {
+        assertEquals(
+            false,
+            shouldApplyCloudPlaybackUpdate(
+                activePlaybackUri = "https://d.pcs.baidu.com/file/42",
+                activePositionMs = 0,
+                activeRequestId = 0,
+                incomingPlaybackUri = "https://d.pcs.baidu.com/file/42",
+                incomingPositionMs = 0,
+                incomingRequestId = 0,
+                pendingSeekPositionMs = -1L
+            )
+        )
+    }
+
+    @Test
+    fun savedCloudProgressStartsAsAPendingRecoveryTarget() {
+        assertEquals(
+            315_000L,
+            initialRemoteSeekPosition(
+                VideoItem(
+                    uri = "baidupan://file/42",
+                    title = "lesson.mp4",
+                    positionMs = 315_000L,
+                    sourceType = VideoSourceType.BAIDU_NETDISK,
+                    playbackUri = "https://d.pcs.baidu.com/file/42"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun localVideoDoesNotCreateACloudRecoveryTarget() {
+        assertEquals(
+            -1L,
+            initialRemoteSeekPosition(
+                VideoItem(
+                    uri = "file:///lesson.mp4",
+                    title = "lesson.mp4",
+                    positionMs = 315_000L
+                )
+            )
+        )
+    }
+
+    @Test
+    fun cachedCloudVideoUsesTheLocalSeekPath() {
+        val cachedVideo = VideoItem(
+            uri = "baidupan://file/42",
+            title = "lesson.mp4",
+            positionMs = 315_000L,
+            sourceType = VideoSourceType.BAIDU_NETDISK,
+            playbackUri = "file:///data/user/0/cache/lesson.mp4"
+        )
+
+        assertEquals(false, usesRemoteCloudStreaming(cachedVideo))
+        assertEquals(-1L, initialRemoteSeekPosition(cachedVideo))
+    }
+
+    @Test
+    fun uncachedCloudVideoUsesTheRemoteSeekRecoveryPath() {
+        assertEquals(
+            true,
+            usesRemoteCloudStreaming(
+                VideoItem(
+                    uri = "baidupan://file/42",
+                    title = "lesson.mp4",
+                    sourceType = VideoSourceType.BAIDU_NETDISK,
+                    playbackUri = "https://d.pcs.baidu.com/file/42"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun unresolvedCloudSeekPersistsOnlyTheLastRealPosition() {
+        assertEquals(
+            30_000L,
+            playbackPositionForPersistence(
+                requiresRemoteSeekConfirmation = true,
+                pendingSeekPositionMs = 420_000L,
+                playerPositionMs = 0,
+                lastReliablePositionMs = 30_000L
+            )
+        )
+    }
+
+    @Test
+    fun localPlaybackStillUsesThePlayersRealPosition() {
+        assertEquals(
+            0L,
+            playbackPositionForPersistence(
+                requiresRemoteSeekConfirmation = false,
+                pendingSeekPositionMs = -1L,
+                playerPositionMs = 0,
+                lastReliablePositionMs = 420_000L
+            )
+        )
+    }
+
+    @Test
+    fun cloudPlaybackUsesTheRealPositionAfterReachingTheTarget() {
+        assertEquals(
+            422_000L,
+            playbackPositionForPersistence(
+                requiresRemoteSeekConfirmation = true,
+                pendingSeekPositionMs = 420_000L,
+                playerPositionMs = 422_000L,
+                lastReliablePositionMs = 30_000L
             )
         )
     }

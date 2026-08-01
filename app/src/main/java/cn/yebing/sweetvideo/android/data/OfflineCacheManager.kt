@@ -43,7 +43,8 @@ data class OfflineCacheStatus(
     val totalBytes: Long = 0,
     val message: String? = null,
     val width: Int = 0,
-    val height: Int = 0
+    val height: Int = 0,
+    val localPlaybackUri: String? = null
 ) {
     val progress: Float?
         get() = if (totalBytes > 0) {
@@ -528,7 +529,8 @@ class OfflineCacheManager(
                     downloadedBytes = size,
                     totalBytes = size,
                     width = dimensions.width,
-                    height = dimensions.height
+                    height = dimensions.height,
+                    localPlaybackUri = normalizedLocation(location)
                 )
             }
         }
@@ -566,7 +568,7 @@ class OfflineCacheManager(
         completed.keys().forEach { videoUri ->
             val location = completedLocation(completed, videoUri)
             val size = location?.let(::locationSize) ?: 0L
-            if (size > 0) {
+            if (location != null && size > 0) {
                 val dimensions = completedDimensions(completed, videoUri)
                 result[videoUri] = OfflineCacheStatus(
                     videoUri,
@@ -574,7 +576,8 @@ class OfflineCacheManager(
                     size,
                     size,
                     width = dimensions.first,
-                    height = dimensions.second
+                    height = dimensions.second,
+                    localPlaybackUri = normalizedLocation(location)
                 )
             }
         }

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,7 +101,7 @@ fun BaiduCloudPickerDialog(
             runCatching { client.listDirectory(path) }
                 .onSuccess { page ->
                     currentPath = path
-                    files = page.files.filter { it.isDirectory || it.isVideo }
+                    files = page.files.filter { it.isDirectory || it.isPlayableMedia }
                     loading = false
                 }
                 .onFailure { failure ->
@@ -133,9 +134,9 @@ fun BaiduCloudPickerDialog(
             load(parentPath(currentPath))
         }
     }
-    val currentVideos = files.filter { !it.isDirectory && it.isVideo }
-    val allCurrentVideosSelected = currentVideos.isNotEmpty() &&
-        currentVideos.all { it.fsId in selectedItems }
+    val currentMedia = files.filter { !it.isDirectory && it.isPlayableMedia }
+    val allCurrentMediaSelected = currentMedia.isNotEmpty() &&
+        currentMedia.all { it.fsId in selectedItems }
 
     GlassDialog(
         onDismissRequest = {
@@ -197,16 +198,16 @@ fun BaiduCloudPickerDialog(
                 modifier = Modifier.weight(1f)
             )
             TextButton(
-                enabled = currentVideos.isNotEmpty() && !importing,
+                enabled = currentMedia.isNotEmpty() && !importing,
                 onClick = {
-                    selectedItems = if (allCurrentVideosSelected) {
-                        selectedItems - currentVideos.map(BaiduCloudFile::fsId).toSet()
+                    selectedItems = if (allCurrentMediaSelected) {
+                        selectedItems - currentMedia.map(BaiduCloudFile::fsId).toSet()
                     } else {
-                        selectedItems + currentVideos.associateBy(BaiduCloudFile::fsId)
+                        selectedItems + currentMedia.associateBy(BaiduCloudFile::fsId)
                     }
                 }
             ) {
-                Text(if (allCurrentVideosSelected) "取消全选" else "全选视频")
+                Text(if (allCurrentMediaSelected) "取消全选" else "全选音视频")
             }
         }
         HorizontalDivider()
@@ -243,7 +244,7 @@ fun BaiduCloudPickerDialog(
             }
             files.isEmpty() -> {
                 Text(
-                    "这个目录中没有可添加的视频",
+                    "这个目录中没有可添加的音视频",
                     modifier = Modifier.fillMaxWidth().height(260.dp).padding(28.dp)
                 )
             }
@@ -292,8 +293,11 @@ fun BaiduCloudPickerDialog(
                                     .padding(horizontal = 20.dp, vertical = 13.dp)
                             ) {
                                 Icon(
-                                    if (file.isDirectory) Icons.Rounded.Folder
-                                    else Icons.Rounded.Movie,
+                                    when {
+                                        file.isDirectory -> Icons.Rounded.Folder
+                                        file.isAudio -> Icons.Rounded.MusicNote
+                                        else -> Icons.Rounded.Movie
+                                    },
                                     contentDescription = null,
                                     tint = if (file.isDirectory) {
                                         MaterialTheme.colorScheme.primary
@@ -348,7 +352,7 @@ fun BaiduCloudPickerDialog(
             Text(
                 when {
                     importing -> importProgress
-                    selectedItems.isEmpty() -> "请选择视频或长按选择文件夹"
+                    selectedItems.isEmpty() -> "请选择音视频或长按选择文件夹"
                     else -> "已选 ${selectedItems.size} 项"
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -371,7 +375,7 @@ fun BaiduCloudPickerDialog(
                         try {
                             val selectedDirectories = selection.filter(BaiduCloudFile::isDirectory)
                             val discovered = selection
-                                .filter { !it.isDirectory && it.isVideo }
+                                .filter { !it.isDirectory && it.isPlayableMedia }
                                 .associateByTo(linkedMapOf(), BaiduCloudFile::fsId)
                             val pending = ArrayDeque(
                                 selectedDirectories.map(BaiduCloudFile::path)
@@ -385,18 +389,18 @@ fun BaiduCloudPickerDialog(
                                     return@launch
                                 }
                                 importProgress =
-                                    "正在扫描 ${visited.size} 个文件夹 · ${discovered.size} 个视频"
+                                    "正在扫描 ${visited.size} 个文件夹 · ${discovered.size} 个音视频"
                                 val page = client.listDirectory(directory)
                                 page.files.forEach { child ->
                                     if (child.isDirectory) {
                                         pending.addLast(child.path)
-                                    } else if (child.isVideo) {
+                                    } else if (child.isPlayableMedia) {
                                         discovered[child.fsId] = child
                                     }
                                 }
                             }
                             if (discovered.isEmpty()) {
-                                error = "所选项目中没有可导入的视频"
+                                error = "所选项目中没有可导入的音视频"
                             } else {
                                 onImport(
                                     BaiduImportRequest(
