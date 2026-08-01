@@ -3,10 +3,10 @@
 > 快照日期：2026-08-01
 > 项目目录：/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> Git：已发布基线为 `main` / `bb3ed41`；当前发布分支为 `codex/cloud-thumbnail-fix`，待提交、推送并合并到 `main`
+> Git：发布分支 `codex/cloud-thumbnail-fix` 已通过 PR #5 合并到 `main`（`d607da4`）
 > App：1.9.2-hd（versionCode 16）
-> 发布：已发布 GitHub Release `v1.9.1`；本轮待创建正式 `v1.9.2` Release，并上传 `SweetVideo-HD-v1.9.2.apk`
-> 状态：本轮已由用户确认发布。旧网盘数据迁移、播放与流畅度修复、侧栏默认折叠、网盘清晰度补测和网盘音频挂载均已完成；构建通过后发布。
+> 发布：GitHub Release `v1.9.2`，附件 `SweetVideo-HD-v1.9.2.apk`
+> 状态：v1.9.2 已正式发布。旧网盘数据迁移、播放与流畅度修复、侧栏默认折叠、网盘清晰度补测和网盘音频挂载均已完成；自动化构建、58 项单元测试、lint 与 APK 签名兼容性验证通过。
 
 ## 1. 项目目标
 
@@ -137,7 +137,7 @@ JAVA_HOME=/private/tmp/sweetvideo-jdk/openjdk@17/17.0.20/libexec/openjdk.jdk/Con
 5. 用大量视频和 60+ 缓存任务复测滚动、杀进程恢复、并发上限、取消、重试和完整出队。
 6. 若平板仍回到 0，采集设备型号、Android 版本、视频格式/大小和拖动目标时间，并增加 Media3 事件日志；不要再只调整 UI 进度条显示。
 7. 后续修改再次运行完整构建、58 项单测和 lint；UI 稳定后再考虑拆分 `HomeScreen.kt`，不要在真机收尾期间做无关重构。
-8. 安装 v5 候选后验证侧栏启动时只显示一级文件夹，依次点击一级/二级文件夹时只展开当前路径；返回首页后应恢复折叠。
+8. 安装 v1.9.2 后验证侧栏启动时只显示一级文件夹，依次点击一级/二级文件夹时只展开当前路径；返回首页后应恢复折叠。
 9. 在同一网盘目录验证所有视频清晰度标签会逐步补全，并分别挂载 MP3、M4A、FLAC、WAV 测试播放、进度记忆、拖动与离线缓存。
 
 ## 9. 不能改动 / 需要注意的约束
