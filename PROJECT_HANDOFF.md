@@ -5,8 +5,8 @@
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
 > Git：`codex/aliyun-webdav` 已通过 PR #6 合并到 `main`（`a942ecf`）
 > App：1.10.0-hd（versionCode 17）
-> 发布：GitHub Release `v1.10.0` 待创建，附件 `SweetVideo-HD-v1.10.0.apk`
-> 状态：阿里云盘功能、缓存速度优化已由用户真机验收通过；v1.10.0 已完成完整构建、签名校验、源码合并，待上传正式 Release 附件。
+> 发布：GitHub Release [`v1.10.0`](https://github.com/sunchengyan1991/SweetVideo-Android-HD/releases/tag/v1.10.0)，附件 `SweetVideo-HD-v1.10.0.apk`
+> 状态：阿里云盘功能、缓存速度优化已由用户真机验收通过；v1.10.0 已完成完整构建、签名校验、源码合并和正式 Release 发布。
 
 ## 1. 项目目标
 
