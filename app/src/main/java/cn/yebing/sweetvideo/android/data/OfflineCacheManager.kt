@@ -9,8 +9,8 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
-import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.model.VideoItem
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import cn.yebing.sweetvideo.android.model.resolutionTagFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +28,20 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.security.MessageDigest
+
+data class CloudDownloadIdentity(
+    val sourceType: VideoSourceType,
+    val remoteFileId: Long? = null,
+    val remoteAccountId: String? = null,
+    val remotePath: String? = null
+)
+
+data class CloudDownloadLocation(
+    val url: String,
+    val requestHeaders: Map<String, String> = emptyMap(),
+    val sourceLabel: String = "网盘"
+)
 
 enum class OfflineCacheState {
     QUEUED,
@@ -74,7 +88,7 @@ data class OfflineCacheMoveResult(
 @SuppressLint("ApplySharedPref")
 class OfflineCacheManager(
     context: Context,
-    private val resolveDownloadUrl: suspend (Long) -> String
+    private val resolveDownload: suspend (CloudDownloadIdentity) -> CloudDownloadLocation
 ) {
     private val appContext = context.applicationContext
     private val downloadManager =
@@ -112,7 +126,15 @@ class OfflineCacheManager(
     suspend fun enqueue(video: VideoItem): Boolean = withContext(Dispatchers.IO) {
         queueMutex.withLock {
             if (cachedPlaybackUri(video.uri) != null) return@withLock false
-            val remoteId = video.remoteFileId ?: return@withLock false
+            if (video.sourceType == VideoSourceType.LOCAL) return@withLock false
+            if (
+                video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                video.remoteFileId == null
+            ) return@withLock false
+            if (
+                video.sourceType == VideoSourceType.ALIYUN_WEBDAV &&
+                (video.remoteAccountId.isNullOrBlank() || video.remotePath.isNullOrBlank())
+            ) return@withLock false
             val tasks = readTasks().toMutableList()
             val existingIndex = tasks.indexOfFirst { it.videoUri == video.uri }
             if (existingIndex >= 0 && tasks[existingIndex].state != OfflineCacheState.FAILED) {
@@ -123,7 +145,10 @@ class OfflineCacheManager(
             val now = System.currentTimeMillis()
             val task = CacheTask(
                 videoUri = video.uri,
-                remoteFileId = remoteId,
+                sourceType = video.sourceType,
+                remoteFileId = video.remoteFileId,
+                remoteAccountId = video.remoteAccountId,
+                remotePath = video.remotePath,
                 title = video.title,
                 path = destination.absolutePath,
                 totalBytes = video.sizeBytes.coerceAtLeast(0),
@@ -431,7 +456,14 @@ class OfflineCacheManager(
         if (destination.isFile && destination.length() == 0L) destination.delete()
 
         return runCatching {
-            val downloadUrl = resolveDownloadUrl(task.remoteFileId)
+            val download = resolveDownload(
+                CloudDownloadIdentity(
+                    sourceType = task.sourceType,
+                    remoteFileId = task.remoteFileId,
+                    remoteAccountId = task.remoteAccountId,
+                    remotePath = task.remotePath
+                )
+            )
             val extension = task.title.substringAfterLast('.', "mp4")
                 .lowercase()
                 .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
@@ -440,11 +472,10 @@ class OfflineCacheManager(
                 appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
                     ?: error("外部存储不可用")
             ).path
-            val request = DownloadManager.Request(Uri.parse(downloadUrl))
+            val request = DownloadManager.Request(Uri.parse(download.url))
                 .setTitle(task.title)
-                .setDescription("流心播放器正在缓存百度网盘视频")
-                .setMimeType(videoMimeType(extension))
-                .addRequestHeader("User-Agent", BaiduNetdiskClient.USER_AGENT)
+                .setDescription("流心播放器正在缓存${download.sourceLabel}音视频")
+                .setMimeType(mediaMimeType(extension))
                 .setAllowedOverMetered(true)
                 .setAllowedOverRoaming(false)
                 .setNotificationVisibility(
@@ -455,6 +486,7 @@ class OfflineCacheManager(
                     Environment.DIRECTORY_MOVIES,
                     relativePath
                 )
+            download.requestHeaders.forEach(request::addRequestHeader)
             val downloadId = downloadManager.enqueue(request)
             task.copy(
                 downloadId = downloadId,
@@ -619,6 +651,7 @@ class OfflineCacheManager(
             }
             tasks += CacheTask(
                 videoUri = videoUri,
+                sourceType = VideoSourceType.BAIDU_NETDISK,
                 remoteFileId = remoteFileId,
                 title = metadata.optString("title").ifBlank { "百度网盘视频.mp4" },
                 path = metadata.optString("path"),
@@ -639,7 +672,6 @@ class OfflineCacheManager(
     }
 
     private fun cacheDestination(video: VideoItem): File {
-        val remoteId = requireNotNull(video.remoteFileId)
         val extension = video.title.substringAfterLast('.', "mp4")
             .lowercase()
             .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
@@ -648,7 +680,11 @@ class OfflineCacheManager(
             .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
             .take(60)
             .ifBlank { "video" }
-        val fileName = "${remoteId}_${safeTitle}.$extension"
+        val key = MessageDigest.getInstance("SHA-256")
+            .digest(video.uri.toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+        val fileName = "${key}_${safeTitle}.$extension"
         return File(
             appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
             "$CACHE_DIRECTORY/$fileName"
@@ -829,7 +865,7 @@ class OfflineCacheManager(
         }
         val base = safeTitle.substringBeforeLast('.', safeTitle)
         val extension = safeTitle.substringAfterLast('.', "")
-        val mimeType = videoMimeType(extension.lowercase())
+        val mimeType = mediaMimeType(extension.lowercase())
         var candidate = safeTitle
         var suffix = 2
         while (directory.findFile(candidate) != null) {
@@ -877,10 +913,19 @@ class OfflineCacheManager(
             .takeIf { it in ALLOWED_CONCURRENCY }
             ?: DEFAULT_CONCURRENCY
 
-    private fun videoMimeType(extension: String): String = when (extension) {
+    private fun mediaMimeType(extension: String): String = when (extension) {
         "ts", "m2ts" -> "video/mp2t"
         "mkv" -> "video/x-matroska"
         "webm" -> "video/webm"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "flac" -> "audio/flac"
+        "wav" -> "audio/wav"
+        "ogg", "oga", "opus" -> "audio/ogg"
+        "amr" -> "audio/amr"
+        "ac3" -> "audio/ac3"
+        "ec3" -> "audio/eac3"
         else -> "video/mp4"
     }
 
@@ -909,7 +954,10 @@ class OfflineCacheManager(
 
     private data class CacheTask(
         val videoUri: String,
-        val remoteFileId: Long,
+        val sourceType: VideoSourceType = VideoSourceType.BAIDU_NETDISK,
+        val remoteFileId: Long? = null,
+        val remoteAccountId: String? = null,
+        val remotePath: String? = null,
         val title: String,
         val path: String,
         val totalBytes: Long = 0,
@@ -925,7 +973,10 @@ class OfflineCacheManager(
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("videoUri", videoUri)
-            .put("remoteFileId", remoteFileId)
+            .put("sourceType", sourceType.name)
+            .put("remoteFileId", remoteFileId ?: 0)
+            .put("remoteAccountId", remoteAccountId ?: "")
+            .put("remotePath", remotePath ?: "")
             .put("title", title)
             .put("path", path)
             .put("totalBytes", totalBytes)
@@ -943,11 +994,25 @@ class OfflineCacheManager(
     private fun JSONObject.toCacheTask(): CacheTask? {
         val videoUri = optString("videoUri")
         val remoteFileId = optLong("remoteFileId", 0)
-        if (videoUri.isBlank() || remoteFileId <= 0) return null
+            .takeIf { it > 0 }
+        val sourceType = runCatching {
+            VideoSourceType.valueOf(optString("sourceType", VideoSourceType.BAIDU_NETDISK.name))
+        }.getOrDefault(VideoSourceType.BAIDU_NETDISK)
+        val remoteAccountId = optString("remoteAccountId").takeIf(String::isNotBlank)
+        val remotePath = optString("remotePath").takeIf(String::isNotBlank)
+        if (videoUri.isBlank()) return null
+        if (sourceType == VideoSourceType.BAIDU_NETDISK && remoteFileId == null) return null
+        if (
+            sourceType == VideoSourceType.ALIYUN_WEBDAV &&
+            (remoteAccountId == null || remotePath == null)
+        ) return null
         val now = System.currentTimeMillis()
         return CacheTask(
             videoUri = videoUri,
+            sourceType = sourceType,
             remoteFileId = remoteFileId,
+            remoteAccountId = remoteAccountId,
+            remotePath = remotePath,
             title = optString("title").ifBlank { "百度网盘视频.mp4" },
             path = optString("path"),
             totalBytes = optLong("totalBytes", 0).coerceAtLeast(0),

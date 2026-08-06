@@ -15,7 +15,11 @@ class BaiduSessionStore(context: Context) {
     private val preferences =
         context.getSharedPreferences("sweet_video_baidu_auth", Context.MODE_PRIVATE)
 
-    fun read(): BaiduSession? {
+    fun read(): BaiduSession? = synchronized(SESSION_LOCK) {
+        readUnlocked()
+    }
+
+    private fun readUnlocked(): BaiduSession? {
         val encrypted = preferences.getString(KEY_SESSION, null) ?: return null
         return runCatching {
             val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
@@ -31,12 +35,12 @@ class BaiduSessionStore(context: Context) {
                 expiresAt = json.getLong("expiresAt")
             )
         }.getOrElse {
-            clear()
+            preferences.edit().remove(KEY_SESSION).apply()
             null
         }
     }
 
-    fun write(session: BaiduSession) {
+    fun write(session: BaiduSession) = synchronized(SESSION_LOCK) {
         val json = JSONObject()
             .put("accessToken", session.accessToken)
             .put("expiresAt", session.expiresAt)
@@ -52,9 +56,20 @@ class BaiduSessionStore(context: Context) {
             .apply()
     }
 
-    fun clear() {
+    fun clear() = synchronized(SESSION_LOCK) {
         preferences.edit().remove(KEY_SESSION).apply()
     }
+
+    /** Prevent an older in-flight request from erasing a freshly authorized token. */
+    fun clearIfAccessTokenMatches(failedAccessToken: String): Boolean =
+        synchronized(SESSION_LOCK) {
+            val current = readUnlocked()?.accessToken
+            if (!shouldClearBaiduSession(failedAccessToken, current)) {
+                return@synchronized false
+            }
+            preferences.edit().remove(KEY_SESSION).apply()
+            true
+        }
 
     private fun secretKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -76,6 +91,7 @@ class BaiduSessionStore(context: Context) {
     }
 
     private companion object {
+        val SESSION_LOCK = Any()
         const val KEY_SESSION = "encrypted_session"
         const val KEY_ALIAS = "sweet_video_baidu_oauth"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

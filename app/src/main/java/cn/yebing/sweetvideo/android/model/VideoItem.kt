@@ -18,11 +18,13 @@ data class VideoItem(
     val lastPlayedAt: Long = 0,
     val sourceType: VideoSourceType = VideoSourceType.LOCAL,
     val remoteFileId: Long? = null,
+    val remoteAccountId: String? = null,
     val remotePath: String? = null,
     val thumbnailUrl: String? = null,
     val thumbnailSourceUri: String? = null,
     val resolutionHint: String? = null,
     val playbackUri: String? = null,
+    val requestHeaders: Map<String, String> = emptyMap(),
     val playbackRequestId: Long = 0
 ) {
     val progress: Float
@@ -38,7 +40,7 @@ data class VideoItem(
     val resolutionTag: String?
         get() = normalizeResolutionTag(resolutionHint)
             ?: resolutionTagFor(width, height)
-            ?: if (sourceType == VideoSourceType.BAIDU_NETDISK && !isAudioItem) {
+            ?: if (sourceType != VideoSourceType.LOCAL && !isAudioItem) {
                 normalizeResolutionTag(title)
             } else {
                 null
@@ -112,7 +114,8 @@ private val AUDIO_EXTENSIONS = setOf(
 
 enum class VideoSourceType {
     LOCAL,
-    BAIDU_NETDISK
+    BAIDU_NETDISK,
+    ALIYUN_WEBDAV
 }
 
 fun formatDuration(durationMs: Long): String {

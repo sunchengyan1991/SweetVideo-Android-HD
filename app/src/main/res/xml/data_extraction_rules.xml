@@ -2,8 +2,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="sweet_video_webdav_auth.xml" />
+        <exclude domain="sharedpref" path="sweet_video_embedded_openlist.xml" />
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="sweet_video_webdav_auth.xml" />
+        <exclude domain="sharedpref" path="sweet_video_embedded_openlist.xml" />
     </device-transfer>
 </data-extraction-rules>

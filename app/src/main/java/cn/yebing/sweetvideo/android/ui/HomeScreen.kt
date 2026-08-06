@@ -207,6 +207,7 @@ fun HomeScreen(
     onPickAudio: () -> Unit,
     onPickFolder: () -> Unit,
     onPickBaiduNetdisk: () -> Unit,
+    onPickAliyunNetdisk: () -> Unit,
     onCreateFolder: (String, String?) -> Unit,
     onRenameFolder: (String, String) -> Unit,
     onMoveFolder: (String, String?) -> Unit,
@@ -474,6 +475,10 @@ fun HomeScreen(
                 onPickBaiduNetdisk = {
                     importOptionsOpen = false
                     onPickBaiduNetdisk()
+                },
+                onPickAliyunNetdisk = {
+                    importOptionsOpen = false
+                    onPickAliyunNetdisk()
                 }
             )
         }
@@ -658,8 +663,8 @@ fun HomeScreen(
                 title = { Text("删除视频") },
                 text = {
                     Text(
-                        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
-                            "将从流心播放器列表移除，不会删除百度网盘中的源视频。"
+                        if (video.sourceType != VideoSourceType.LOCAL) {
+                            "将从流心播放器列表移除，不会删除网盘中的源文件。"
                         } else {
                             "可仅从播放器列表移除，也可尝试删除设备源文件。删除源文件需要系统授权，且无法撤销。"
                         }
@@ -668,14 +673,14 @@ fun HomeScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         removeVideoTarget = null
-                        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                        if (video.sourceType != VideoSourceType.LOCAL) {
                             onRemove(video.uri)
                         } else {
                             deleteSourceTarget = video
                         }
                     }) {
                         Text(
-                            if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+                            if (video.sourceType != VideoSourceType.LOCAL) {
                                 "从列表移除"
                             } else {
                                 "删除源文件"
@@ -686,7 +691,7 @@ fun HomeScreen(
                 dismissButton = {
                     Row {
                         TextButton(onClick = { removeVideoTarget = null }) { Text("取消") }
-                        if (video.sourceType != VideoSourceType.BAIDU_NETDISK) {
+                        if (video.sourceType == VideoSourceType.LOCAL) {
                             TextButton(onClick = {
                                 removeVideoTarget = null
                                 onRemove(video.uri)
@@ -771,7 +776,8 @@ private fun ImportOptionsSheet(
     onPickVideoLibrary: () -> Unit,
     onPickAudio: () -> Unit,
     onPickFolder: () -> Unit,
-    onPickBaiduNetdisk: () -> Unit
+    onPickBaiduNetdisk: () -> Unit,
+    onPickAliyunNetdisk: () -> Unit
 ) {
     GlassDialog(onDismissRequest = onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -811,6 +817,12 @@ private fun ImportOptionsSheet(
                 "从百度网盘添加",
                 "无需下载，添加后可在播放器内直接观看并续播",
                 onClick = onPickBaiduNetdisk
+            )
+            SheetAction(
+                Icons.Rounded.Cloud,
+                "从阿里云盘添加",
+                "通过自己的 OpenList/AList WebDAV 连接，无需开发者账号",
+                onClick = onPickAliyunNetdisk
             )
             Spacer(Modifier.height(20.dp))
         }
@@ -901,7 +913,7 @@ private fun VideoActionSheet(
             )
         }
         SheetAction(Icons.Rounded.Info, "详情", null) { dismissThen(onDetails) }
-        if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
+        if (video.sourceType != VideoSourceType.LOCAL) {
             when (cacheStatus?.state) {
                 OfflineCacheState.CACHED -> SheetAction(
                     Icons.Rounded.CheckCircle,
@@ -977,7 +989,7 @@ private fun VideoActionPreview(
             (video.resolutionTag ?: cacheStatus?.resolutionTag)?.let { tag ->
                 ResolutionTag(
                     tag = tag,
-                    remoteStreaming = video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                    remoteStreaming = video.sourceType != VideoSourceType.LOCAL &&
                         cacheStatus?.state != OfflineCacheState.CACHED
                 )
                 Spacer(Modifier.width(10.dp))
@@ -1194,8 +1206,13 @@ private fun VideoDetailsDialog(video: VideoItem, onDismiss: () -> Unit) {
                 DetailRow("字幕", if (video.subtitleUri == null) "未绑定" else "已绑定外挂字幕")
                 DetailRow(
                     "源位置",
-                    if (video.sourceType == VideoSourceType.BAIDU_NETDISK) {
-                        "百度网盘 ${video.remotePath.orEmpty()}"
+                    if (video.sourceType != VideoSourceType.LOCAL) {
+                        val source = if (video.sourceType == VideoSourceType.ALIYUN_WEBDAV) {
+                            "阿里云盘"
+                        } else {
+                            "百度网盘"
+                        }
+                        "$source ${video.remotePath.orEmpty()}"
                     } else {
                         Uri.parse(video.uri).lastPathSegment ?: video.uri
                     }
@@ -2954,7 +2971,7 @@ private fun DenseVideoItem(
                 (video.resolutionTag ?: cacheStatus?.resolutionTag)?.let { tag ->
                     ResolutionTag(
                         tag = tag,
-                        remoteStreaming = video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                        remoteStreaming = video.sourceType != VideoSourceType.LOCAL &&
                             cacheStatus?.state != OfflineCacheState.CACHED,
                         modifier = Modifier.padding(top = 6.dp)
                     )
@@ -2977,7 +2994,7 @@ private fun DenseVideoItem(
                     Spacer(Modifier.width(9.dp))
                     VideoProgressRing(video.progress)
                 }
-                if (video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+                if (video.sourceType != VideoSourceType.LOCAL &&
                     cacheStatus != null
                 ) {
                     Text(
@@ -3068,6 +3085,7 @@ private fun VideoThumbnail(
         video.sourceType,
         video.thumbnailSourceUri,
         video.playbackUri,
+        video.requestHeaders,
         cachedPlaybackUri,
         isAudio
     ) {
@@ -3113,7 +3131,7 @@ private fun VideoThumbnail(
                     }
                 }
                 videoSources.forEach { source ->
-                    decodeVideoFrame(context, source)?.let { bitmap ->
+                    decodeVideoFrame(context, source, video.requestHeaders)?.let { bitmap ->
                         writeThumbnailDiskCache(diskFile, bitmap)
                         return@decode bitmap
                     }
@@ -3214,7 +3232,11 @@ private fun downloadThumbnail(value: String): ByteArray? = runCatching {
     }
 }.getOrNull()
 
-private fun decodeVideoFrame(context: android.content.Context, source: String): Bitmap? {
+private fun decodeVideoFrame(
+    context: android.content.Context,
+    source: String,
+    requestHeaders: Map<String, String> = emptyMap()
+): Bitmap? {
     val retriever = MediaMetadataRetriever()
     return try {
         val uri = Uri.parse(source)
@@ -3224,7 +3246,7 @@ private fun decodeVideoFrame(context: android.content.Context, source: String): 
                 mapOf(
                     "User-Agent" to THUMBNAIL_USER_AGENT,
                     "Referer" to "https://pan.baidu.com/"
-                )
+                ) + requestHeaders
             )
             "file" -> retriever.setDataSource(uri.path ?: source)
             null, "" -> retriever.setDataSource(source)
@@ -3763,7 +3785,7 @@ private fun CacheFilesContent(
                     )
                     Text(
                         if (tab == CacheFilesTab.COMPLETED) {
-                            "在百度网盘视频的长按菜单中选择“离线缓存”"
+                            "在网盘音视频的长按菜单中选择“离线缓存”"
                         } else {
                             "排队、下载、暂停和失败任务会显示在这里"
                         },
@@ -3816,7 +3838,7 @@ private fun CacheFilesContent(
             title = { Text("删除所选缓存？") },
             text = {
                 Text(
-                    "只会删除 ${selectedUris.size} 个设备缓存文件，不会删除播放列表记录或百度网盘源视频。之后联网即可继续播放，也可以重新缓存。"
+                    "只会删除 ${selectedUris.size} 个设备缓存文件，不会删除播放列表记录或网盘源文件。之后联网即可继续播放，也可以重新缓存。"
                 )
             },
             confirmButton = {

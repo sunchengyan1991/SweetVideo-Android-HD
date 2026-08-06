@@ -211,7 +211,8 @@ class BaiduNetdiskClient(
         endpoint: String,
         parameters: LinkedHashMap<String, String>
     ): JSONObject {
-        parameters["access_token"] = requiredSession().accessToken
+        val requestAccessToken = requiredSession().accessToken
+        parameters["access_token"] = requestAccessToken
         val connection = URL("$endpoint?${parameters.toQuery()}").openConnection()
             as HttpURLConnection
         return try {
@@ -225,10 +226,17 @@ class BaiduNetdiskClient(
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
             val json = runCatching { JSONObject(body) }
-                .getOrElse { throw BaiduApiException(code, "百度网盘返回了无法识别的数据") }
+                .getOrElse {
+                    if (isBaiduAuthorizationFailure(errno = 0, httpCode = code)) {
+                        sessionStore.clearIfAccessTokenMatches(requestAccessToken)
+                    }
+                    throw BaiduApiException(code, "百度网盘返回了无法识别的数据")
+                }
             val errno = json.optInt("errno", 0)
             if (code !in 200..299 || errno != 0) {
-                if (errno in AUTH_ERRORS || code == 401) sessionStore.clear()
+                if (isBaiduAuthorizationFailure(errno, code)) {
+                    sessionStore.clearIfAccessTokenMatches(requestAccessToken)
+                }
                 throw BaiduApiException(errno.takeIf { it != 0 } ?: code, errorMessage(errno))
             }
             json
@@ -383,6 +391,5 @@ class BaiduNetdiskClient(
             "resolution", "video_resolution", "dimension", "dimensions",
             "definition", "quality", "clarity", "video_size"
         )
-        private val AUTH_ERRORS = setOf(6, 110, 111, -6)
     }
 }

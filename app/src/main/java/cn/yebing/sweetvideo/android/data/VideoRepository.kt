@@ -9,6 +9,9 @@ import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduCloudFile
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduVideoMetadata
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavCloudFile
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavImportRequest
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavVideoMetadata
 import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
@@ -257,6 +260,108 @@ class VideoRepository(private val context: Context) {
         )
     }
 
+    suspend fun addWebDavImport(
+        request: WebDavImportRequest,
+        folderId: String = HOME_FOLDER_ID
+    ): ImportResult = withContext(Dispatchers.IO) {
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        val folders = migrated.folders.toMutableList()
+        val targetId = validFolderId(folderId, folders)
+        val requestedRoots = request.directoryRoots
+            .map(::normalizeRemotePath)
+            .filter { it != "/" }
+            .distinct()
+            .sortedBy(String::length)
+        val roots = buildList {
+            requestedRoots.forEach { candidate ->
+                if (none { candidate == it || candidate.startsWith("$it/") }) add(candidate)
+            }
+        }
+        var imported = 0
+        var reassigned = 0
+
+        fun ensureRemoteFolder(name: String, parentId: String, remotePath: String): String {
+            val sourceUri = "webdav://${request.accountId}/directory${normalizeRemotePath(remotePath)}"
+            folders.firstOrNull { it.sourceUri == sourceUri }?.let { return it.id }
+            folders.firstOrNull {
+                it.name.equals(name, ignoreCase = true) &&
+                    sameFolderLevel(it.parentId, parentId)
+            }?.let { return it.id }
+            val nextSortOrder = folders
+                .filter { sameFolderLevel(it.parentId, parentId) }
+                .maxOfOrNull(LibraryFolder::sortOrder)
+                ?.plus(1)
+                ?: 0
+            return LibraryFolder(
+                id = newFolderId(),
+                name = name,
+                parentId = parentId,
+                sourceUri = sourceUri,
+                sortOrder = nextSortOrder
+            ).also(folders::add).id
+        }
+
+        fun destinationFolder(file: WebDavCloudFile): String {
+            val filePath = normalizeRemotePath(file.path)
+            val root = roots.firstOrNull { filePath == it || filePath.startsWith("$it/") }
+                ?: return targetId
+            val parentPath = filePath.substringBeforeLast('/', root)
+            val relativeParent = parentPath.removePrefix(root).trim('/')
+            val segments = buildList {
+                add(root.substringAfterLast('/'))
+                if (relativeParent.isNotBlank()) addAll(relativeParent.split('/'))
+            }
+            var parentId = targetId
+            var remoteCursor = root.substringBeforeLast('/', "")
+            segments.forEach { segment ->
+                remoteCursor = "$remoteCursor/$segment"
+                parentId = ensureRemoteFolder(segment, parentId, remoteCursor)
+            }
+            return parentId
+        }
+
+        request.files
+            .filter { !it.isDirectory && it.isPlayableMedia }
+            .distinctBy(WebDavCloudFile::stableUri)
+            .forEach { file ->
+                val destinationId = destinationFolder(file)
+                val stored = StoredEntry(
+                    uri = file.stableUri,
+                    folderId = destinationId,
+                    sourceType = VideoSourceType.ALIYUN_WEBDAV.name,
+                    remoteAccountId = request.accountId,
+                    remotePath = file.path,
+                    sourceTitle = file.name,
+                    sourceSizeBytes = file.sizeBytes
+                )
+                val index = entries.indexOfFirst { it.uri == file.stableUri }
+                if (index < 0) {
+                    entries += stored
+                    imported++
+                } else {
+                    val existing = entries[index]
+                    if (existing.folderId != destinationId) reassigned++
+                    entries[index] = stored.copy(
+                        customTitle = existing.customTitle,
+                        subtitleUri = existing.subtitleUri,
+                        sourceDurationMs = existing.sourceDurationMs,
+                        sourceWidth = existing.sourceWidth,
+                        sourceHeight = existing.sourceHeight,
+                        thumbnailUrl = existing.thumbnailUrl,
+                        sourceResolutionHint = existing.sourceResolutionHint
+                    )
+                }
+            }
+        writeFolders(folders)
+        writeEntries(entries)
+        ImportResult(
+            library = loadLibraryInternal(entries, folders),
+            importedCount = imported,
+            reassignedCount = reassigned
+        )
+    }
+
     suspend fun updateBaiduVideoMetadata(
         metadataByFileId: Map<Long, BaiduVideoMetadata>
     ): Boolean = withContext(Dispatchers.IO) {
@@ -276,6 +381,34 @@ class VideoRepository(private val context: Context) {
                 thumbnailUrl = metadata.thumbnailUrl ?: entry.thumbnailUrl,
                 sourceResolutionHint = metadata.resolutionHint
                     ?: entry.sourceResolutionHint
+            )
+            if (updated != entry) {
+                entries[index] = updated
+                changed = true
+            }
+        }
+        if (changed) {
+            writeEntries(entries)
+            preferences.edit().remove(KEY_SNAPSHOT).apply()
+        }
+        changed
+    }
+
+    suspend fun updateWebDavVideoMetadata(
+        metadataByUri: Map<String, WebDavVideoMetadata>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (metadataByUri.isEmpty()) return@withContext false
+        val migrated = readMigratedStorage()
+        val entries = migrated.entries.toMutableList()
+        var changed = false
+        entries.indices.forEach { index ->
+            val entry = entries[index]
+            val metadata = metadataByUri[entry.uri] ?: return@forEach
+            val updated = entry.copy(
+                sourceDurationMs = metadata.durationMs.takeIf { it > 0 }
+                    ?: entry.sourceDurationMs,
+                sourceWidth = metadata.width.takeIf { it > 0 } ?: entry.sourceWidth,
+                sourceHeight = metadata.height.takeIf { it > 0 } ?: entry.sourceHeight
             )
             if (updated != entry) {
                 entries[index] = updated
@@ -636,7 +769,7 @@ class VideoRepository(private val context: Context) {
         val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         val videos = migrated.entries.mapNotNull { entry ->
-            if (entry.isBaidu) {
+            if (entry.isCloud) {
                 entry.toCloudVideo(
                     folder = folderNames[entry.folderId] ?: "首页",
                     storedPosition = progress.optLong(entry.uri, 0),
@@ -678,7 +811,7 @@ class VideoRepository(private val context: Context) {
         val durations = readLongMap(KEY_DURATIONS)
         val recent = readLongMap(KEY_LAST_PLAYED)
         val videos = migrated.entries.map { entry ->
-            if (entry.isBaidu) {
+            if (entry.isCloud) {
                 return@map entry.toCloudVideo(
                     folder = folderNames[entry.folderId] ?: "首页",
                     storedPosition = progress.optLong(entry.uri, 0),
@@ -766,6 +899,7 @@ class VideoRepository(private val context: Context) {
                             )
                         }.getOrDefault(VideoSourceType.LOCAL),
                         remoteFileId = entry.remoteFileId,
+                        remoteAccountId = entry.remoteAccountId,
                         remotePath = entry.remotePath,
                         thumbnailUrl = entry.thumbnailUrl,
                         resolutionHint = entry.sourceResolutionHint
@@ -946,6 +1080,8 @@ class VideoRepository(private val context: Context) {
                             ),
                             remoteFileId = item.optLong("remoteFileId", 0)
                                 .takeIf { it > 0 },
+                            remoteAccountId = item.optString("remoteAccountId")
+                                .takeIf(String::isNotBlank),
                             remotePath = item.optString("remotePath").takeIf(String::isNotBlank),
                             sourceTitle = item.optString("sourceTitle").takeIf(String::isNotBlank),
                             sourceDurationMs = item.optLong("sourceDurationMs", 0),
@@ -973,6 +1109,7 @@ class VideoRepository(private val context: Context) {
                     .put("subtitleUri", entry.subtitleUri ?: "")
                     .put("sourceType", entry.sourceType)
                     .put("remoteFileId", entry.remoteFileId ?: 0)
+                    .put("remoteAccountId", entry.remoteAccountId ?: "")
                     .put("remotePath", entry.remotePath ?: "")
                     .put("sourceTitle", entry.sourceTitle ?: "")
                     .put("sourceDurationMs", entry.sourceDurationMs)
@@ -1060,6 +1197,7 @@ class VideoRepository(private val context: Context) {
         val subtitleUri: String? = null,
         val sourceType: String = VideoSourceType.LOCAL.name,
         val remoteFileId: Long? = null,
+        val remoteAccountId: String? = null,
         val remotePath: String? = null,
         val sourceTitle: String? = null,
         val sourceDurationMs: Long = 0,
@@ -1069,20 +1207,32 @@ class VideoRepository(private val context: Context) {
         val thumbnailUrl: String? = null,
         val sourceResolutionHint: String? = null
     ) {
-        val isBaidu: Boolean
+        val isCloud: Boolean
             get() = sourceType == VideoSourceType.BAIDU_NETDISK.name ||
-                uri.startsWith("baidupan://")
+                sourceType == VideoSourceType.ALIYUN_WEBDAV.name ||
+                uri.startsWith("baidupan://") ||
+                uri.startsWith("webdav://")
 
         fun toCloudVideo(
             folder: String,
             storedPosition: Long,
             lastPlayed: Long
-        ): VideoItem = VideoItem(
+        ): VideoItem {
+            val resolvedSourceType = runCatching { VideoSourceType.valueOf(sourceType) }
+                .getOrElse {
+                    if (uri.startsWith("webdav://")) VideoSourceType.ALIYUN_WEBDAV
+                    else VideoSourceType.BAIDU_NETDISK
+                }
+            return VideoItem(
             uri = uri,
             title = customTitle?.takeIf(String::isNotBlank)
                 ?: sourceTitle?.takeIf(String::isNotBlank)
                 ?: remotePath?.substringAfterLast('/')
-                ?: "百度网盘媒体",
+                ?: if (resolvedSourceType == VideoSourceType.ALIYUN_WEBDAV) {
+                    "阿里云盘媒体"
+                } else {
+                    "百度网盘媒体"
+                },
             durationMs = sourceDurationMs,
             width = sourceWidth,
             height = sourceHeight,
@@ -1092,12 +1242,14 @@ class VideoRepository(private val context: Context) {
             subtitleUri = subtitleUri,
             positionMs = storedPosition,
             lastPlayedAt = lastPlayed,
-            sourceType = VideoSourceType.BAIDU_NETDISK,
+            sourceType = resolvedSourceType,
             remoteFileId = remoteFileId,
+            remoteAccountId = remoteAccountId,
             remotePath = remotePath,
             thumbnailUrl = thumbnailUrl,
             resolutionHint = sourceResolutionHint
         )
+        }
     }
 
     private data class MigratedStorage(
@@ -1121,7 +1273,7 @@ class VideoRepository(private val context: Context) {
     }
 }
 
-internal const val CURRENT_VIDEO_SNAPSHOT_VERSION = 2
+internal const val CURRENT_VIDEO_SNAPSHOT_VERSION = 3
 
 internal fun isCompatibleVideoSnapshotVersion(storedVersion: Int): Boolean =
     storedVersion == CURRENT_VIDEO_SNAPSHOT_VERSION

@@ -24,6 +24,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cn.yebing.sweetvideo.android.ui.HomeScreen
 import cn.yebing.sweetvideo.android.ui.BaiduCloudPickerDialog
 import cn.yebing.sweetvideo.android.ui.PlayerScreen
+import cn.yebing.sweetvideo.android.ui.WebDavCloudPickerDialog
 import cn.yebing.sweetvideo.android.ui.theme.SweetVideoTheme
 
 @androidx.media3.common.util.UnstableApi
@@ -43,6 +44,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             var baiduPickerOpen by remember { mutableStateOf(false) }
+            var webDavPickerOpen by remember { mutableStateOf(false) }
             var pendingCacheMoveUris by remember { mutableStateOf<Set<String>>(emptySet()) }
 
             LaunchedEffect(incomingVideoUri, state.isLoading) {
@@ -162,6 +164,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onPickFolder = { pickFolder.launch(null) },
                         onPickBaiduNetdisk = { baiduPickerOpen = true },
+                        onPickAliyunNetdisk = { webDavPickerOpen = true },
                         onCreateFolder = viewModel::createFolder,
                         onRenameFolder = viewModel::renameFolder,
                         onMoveFolder = viewModel::moveFolder,
@@ -211,6 +214,15 @@ class MainActivity : ComponentActivity() {
                             onImport = { request ->
                                 baiduPickerOpen = false
                                 viewModel.addBaiduImport(request)
+                            }
+                        )
+                    }
+                    if (webDavPickerOpen) {
+                        WebDavCloudPickerDialog(
+                            onDismiss = { webDavPickerOpen = false },
+                            onImport = { request ->
+                                webDavPickerOpen = false
+                                viewModel.addWebDavImport(request)
                             }
                         )
                     }

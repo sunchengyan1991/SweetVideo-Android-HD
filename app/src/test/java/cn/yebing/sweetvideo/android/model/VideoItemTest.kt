@@ -8,6 +8,19 @@ import org.junit.Test
 
 class VideoItemTest {
     @Test
+    fun `WebDAV cloud media can infer resolution from filename`() {
+        val item = VideoItem(
+            uri = "webdav://file/abc",
+            title = "lesson_1080p.mp4",
+            sourceType = VideoSourceType.ALIYUN_WEBDAV,
+            remoteAccountId = "account",
+            remotePath = "/lesson_1080p.mp4"
+        )
+
+        assertEquals("1080P", item.resolutionTag)
+    }
+
+    @Test
     fun standardLandscapeResolutionsUseExpectedLabels() {
         assertEquals("720P", resolutionTagFor(1280, 720))
         assertEquals("1080P", resolutionTagFor(1920, 1080))
