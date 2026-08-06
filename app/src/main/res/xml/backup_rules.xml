@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="sweet_video_webdav_auth.xml" />
+    <exclude domain="sharedpref" path="sweet_video_embedded_openlist.xml" />
 </full-backup-content>

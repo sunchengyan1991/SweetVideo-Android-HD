@@ -10,6 +10,14 @@ import cn.yebing.sweetvideo.android.cloud.baidu.BaiduImportRequest
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduNetdiskClient
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduSessionStore
 import cn.yebing.sweetvideo.android.cloud.baidu.BaiduVideoMetadata
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavClient
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavImportRequest
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavSessionStore
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavCloudFile
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavVideoMetadata
+import cn.yebing.sweetvideo.android.cloud.aliyun.EmbeddedOpenListManager
+import cn.yebing.sweetvideo.android.data.CloudDownloadIdentity
+import cn.yebing.sweetvideo.android.data.CloudDownloadLocation
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
 import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
@@ -296,7 +304,7 @@ private fun List<VideoItem>.withCachedDimensions(
     val updated = map { video ->
         val status = statuses[video.uri]
         if (
-            video.sourceType == VideoSourceType.BAIDU_NETDISK &&
+            video.sourceType != VideoSourceType.LOCAL &&
             status?.state == OfflineCacheState.CACHED &&
             status.width > 0 &&
             status.height > 0 &&
@@ -319,6 +327,11 @@ internal fun shouldRefreshBaiduVideoMetadata(video: VideoItem): Boolean =
                 video.thumbnailSourceUri.isNullOrBlank()
             )
 
+internal fun shouldRefreshWebDavVideoMetadata(video: VideoItem): Boolean =
+    video.sourceType == VideoSourceType.ALIYUN_WEBDAV &&
+        !video.isAudioItem &&
+        (video.resolutionTag == null || video.durationMs <= 0)
+
 internal fun selectBaiduMetadataProbeIds(
     fileIds: List<Long>,
     attemptCounts: Map<Long, Int>,
@@ -333,9 +346,12 @@ internal fun selectBaiduMetadataProbeIds(
 class SweetVideoViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = VideoRepository(application)
     private val baiduClient = BaiduNetdiskClient(BaiduSessionStore(application))
+    private val webDavSessionStore = WebDavSessionStore(application)
+    private val webDavClient = WebDavClient()
+    private val embeddedOpenListManager = EmbeddedOpenListManager(application)
     private val offlineCacheManager = OfflineCacheManager(
         context = application,
-        resolveDownloadUrl = baiduClient::resolvePlaybackUrl
+        resolveDownload = ::resolveCloudDownload
     )
     private val settings =
         application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
@@ -343,6 +359,9 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private val baiduMetadataMutex = Mutex()
     private val baiduMetadataProbeSemaphore = Semaphore(3)
     private val baiduMetadataProbeAttempts = mutableMapOf<Long, Int>()
+    private val webDavMetadataMutex = Mutex()
+    private val webDavMetadataProbeSemaphore = Semaphore(3)
+    private val webDavMetadataProbeAttempts = mutableMapOf<String, Int>()
     private val _uiState = MutableStateFlow(
         SweetVideoUiState(
             selectedFolderId = settings.getString(
@@ -396,6 +415,11 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     fun refresh() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
+            val openListFailure = if (embeddedOpenListManager.isConfigured) {
+                runCatching { embeddedOpenListManager.ensureStarted() }.exceptionOrNull()
+            } else {
+                null
+            }
             val preview = repository.loadLibraryPreview()
             val previewFolderId = validSelectedFolderId(
                 requested = _uiState.value.selectedFolderId,
@@ -405,10 +429,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             settings.edit().putString(KEY_LAST_SELECTED_FOLDER, previewFolderId).apply()
             _uiState.update {
                 it.copy(
-                    videos = preview.videos.withCachedDimensions(it.offlineCacheStatuses),
+                    videos = preview.videos.withCloudRuntimeData()
+                        .withCachedDimensions(it.offlineCacheStatuses),
                     folders = preview.folders,
                     selectedFolderId = previewFolderId,
-                    isLoading = false
+                    isLoading = false,
+                    notice = openListFailure?.message?.let { "阿里云盘启动失败：$it" }
                 )
             }
             val library = repository.loadLibrary()
@@ -425,7 +451,8 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                         .putString(KEY_LAST_SELECTED_FOLDER, selectedFolderId)
                         .apply()
                     it.copy(
-                        videos = library.videos.withCachedDimensions(it.offlineCacheStatuses),
+                        videos = library.videos.withCloudRuntimeData()
+                            .withCachedDimensions(it.offlineCacheStatuses),
                         folders = library.folders,
                         selectedFolderId = selectedFolderId,
                         isLoading = false
@@ -433,6 +460,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
             refreshMissingBaiduVideoMetadata()
+            refreshMissingWebDavVideoMetadata()
         }
     }
 
@@ -519,6 +547,35 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun addWebDavImport(request: WebDavImportRequest) {
+        if (request.files.isEmpty()) return
+        viewModelScope.launch {
+            val target = _uiState.value.selectedFolderId
+            _uiState.update { it.copy(isLoading = true) }
+            val result = repository.addWebDavImport(request, target)
+            val directoryCount = request.directoryRoots.distinct().size
+            val message = when {
+                result.importedCount > 0 && directoryCount > 0 ->
+                    "已递归导入 ${result.importedCount} 个阿里云盘音视频，并保留目录结构"
+                result.importedCount > 0 ->
+                    "已从阿里云盘添加 ${result.importedCount} 个音视频"
+                result.reassignedCount > 0 ->
+                    "已更新 ${result.reassignedCount} 个阿里云盘音视频所在文件夹"
+                else -> "所选阿里云盘音视频已在播放列表中"
+            }
+            _uiState.update {
+                it.copy(
+                    videos = result.library.videos.withCloudRuntimeData(),
+                    folders = result.library.folders,
+                    isLoading = false,
+                    section = HomeSection.LIBRARY,
+                    notice = message
+                )
+            }
+            refreshMissingWebDavVideoMetadata()
+        }
+    }
+
     private fun refreshMissingBaiduVideoMetadata(
         requestedFolderId: String = _uiState.value.selectedFolderId
     ) {
@@ -600,6 +657,68 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
             )
+        }
+    }
+
+    private fun refreshMissingWebDavVideoMetadata(
+        requestedFolderId: String = _uiState.value.selectedFolderId
+    ) {
+        if (!embeddedOpenListManager.isConfigured) return
+        viewModelScope.launch {
+            webDavMetadataMutex.withLock {
+                val candidates = _uiState.value.videos
+                    .filter {
+                        shouldRefreshWebDavVideoMetadata(it) &&
+                            (requestedFolderId == HOME_FOLDER_ID || it.folderId == requestedFolderId)
+                    }
+                    .sortedBy { webDavMetadataProbeAttempts[it.uri] ?: 0 }
+                    .take(MAX_REMOTE_METADATA_PROBES)
+                if (candidates.isEmpty()) return@withLock
+                val account = runCatching { embeddedOpenListManager.ensureStarted() }
+                    .getOrNull() ?: return@withLock
+                candidates.forEach { video ->
+                    webDavMetadataProbeAttempts[video.uri] =
+                        (webDavMetadataProbeAttempts[video.uri] ?: 0) + 1
+                }
+                val metadata = coroutineScope {
+                    candidates.map { video ->
+                        async {
+                            webDavMetadataProbeSemaphore.withPermit {
+                                withTimeoutOrNull(REMOTE_METADATA_TIMEOUT_MS) {
+                                    val path = video.remotePath ?: return@withTimeoutOrNull null
+                                    runCatching {
+                                        webDavClient.probeVideoMetadata(
+                                            account,
+                                            WebDavCloudFile(
+                                                accountId = account.id,
+                                                path = path,
+                                                name = video.title,
+                                                isDirectory = false,
+                                                sizeBytes = video.sizeBytes,
+                                                contentType = "video/*"
+                                            )
+                                        )
+                                    }.getOrNull()
+                                }
+                            }
+                        }
+                    }.awaitAll().filterNotNull().associateBy(WebDavVideoMetadata::videoUri)
+                }
+                if (metadata.isEmpty()) return@withLock
+                repository.updateWebDavVideoMetadata(metadata)
+                _uiState.update { state ->
+                    state.copy(
+                        videos = state.videos.map { video ->
+                            val value = metadata[video.uri] ?: return@map video
+                            video.copy(
+                                durationMs = maxOf(video.durationMs, value.durationMs),
+                                width = value.width.takeIf { it > 0 } ?: video.width,
+                                height = value.height.takeIf { it > 0 } ?: video.height
+                            )
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -884,10 +1003,10 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun cacheVideos(uris: Collection<String>, clearSelection: Boolean) {
         val videos = _uiState.value.videos.filter {
-            it.uri in uris && it.sourceType == VideoSourceType.BAIDU_NETDISK
+            it.uri in uris && it.sourceType != VideoSourceType.LOCAL
         }
         if (videos.isEmpty()) {
-            _uiState.update { it.copy(notice = "所选项目中没有百度网盘音视频") }
+            _uiState.update { it.copy(notice = "所选项目中没有可缓存的网盘音视频") }
             return
         }
         viewModelScope.launch {
@@ -1153,7 +1272,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun play(video: VideoItem) {
-        if (video.sourceType != VideoSourceType.BAIDU_NETDISK) {
+        if (video.sourceType == VideoSourceType.LOCAL) {
             _uiState.update { it.copy(currentVideo = video) }
             return
         }
@@ -1166,9 +1285,48 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             }
             return
         }
+        if (video.sourceType == VideoSourceType.ALIYUN_WEBDAV) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isLoading = true, notice = "正在连接阿里云盘…") }
+                runCatching {
+                    if (video.remoteAccountId == EmbeddedOpenListManager.ACCOUNT_ID) {
+                        embeddedOpenListManager.ensureStarted()
+                    } else {
+                        webDavSessionStore.find(video.remoteAccountId)
+                            ?: error("阿里云盘连接信息已失效")
+                    }
+                }.onSuccess { account ->
+                    val path = video.remotePath
+                    if (path.isNullOrBlank()) {
+                        _uiState.update {
+                            it.copy(isLoading = false, notice = "阿里云盘文件路径已失效，请重新添加")
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                currentVideo = video.copy(
+                                    playbackUri = webDavClient.playbackUrl(account, path),
+                                    requestHeaders = account.requestHeaders
+                                ),
+                                isLoading = false,
+                                notice = null
+                            )
+                        }
+                    }
+                }.onFailure { error ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            notice = error.message ?: "阿里云盘暂时无法播放"
+                        )
+                    }
+                }
+            }
+            return
+        }
         val fileId = video.remoteFileId
         if (fileId == null) {
-            _uiState.update { it.copy(notice = "这个网盘音视频缺少文件标识，请重新添加") }
+            _uiState.update { it.copy(notice = "这个百度网盘音视频缺少文件标识，请重新添加") }
             return
         }
         viewModelScope.launch {
@@ -1202,6 +1360,59 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 playbackRequestId = video.playbackRequestId + 1
             )
         )
+    }
+
+    private fun List<VideoItem>.withCloudRuntimeData(): List<VideoItem> {
+        if (none { it.sourceType == VideoSourceType.ALIYUN_WEBDAV }) return this
+        val accountsById = webDavSessionStore.accounts().associateBy { it.id }
+        return map { video ->
+            if (video.sourceType != VideoSourceType.ALIYUN_WEBDAV) return@map video
+            val account = accountsById[video.remoteAccountId] ?: return@map video
+            val path = video.remotePath ?: return@map video
+            video.copy(
+                playbackUri = webDavClient.playbackUrl(account, path),
+                requestHeaders = account.requestHeaders
+            )
+        }
+    }
+
+    private suspend fun resolveCloudDownload(
+        identity: CloudDownloadIdentity
+    ): CloudDownloadLocation = when (identity.sourceType) {
+        VideoSourceType.BAIDU_NETDISK -> CloudDownloadLocation(
+            url = baiduClient.resolvePlaybackUrl(
+                requireNotNull(identity.remoteFileId) { "百度网盘文件标识缺失" }
+            ),
+            requestHeaders = mapOf("User-Agent" to BaiduNetdiskClient.USER_AGENT),
+            sourceLabel = "百度网盘"
+        )
+        VideoSourceType.ALIYUN_WEBDAV -> {
+            val embedded = identity.remoteAccountId == EmbeddedOpenListManager.ACCOUNT_ID
+            val account = if (embedded) {
+                embeddedOpenListManager.ensureStarted()
+            } else {
+                webDavSessionStore.find(identity.remoteAccountId)
+                    ?: error("阿里云盘连接信息已失效")
+            }
+            val path = identity.remotePath ?: error("阿里云盘文件路径缺失")
+            if (embedded) {
+                val location = webDavClient.resolveDownloadLocation(account, path)
+                CloudDownloadLocation(
+                    url = location.url,
+                    requestHeaders = location.requestHeaders +
+                        ("User-Agent" to WebDavClient.USER_AGENT),
+                    sourceLabel = "阿里云盘"
+                )
+            } else {
+                CloudDownloadLocation(
+                    url = webDavClient.playbackUrl(account, path),
+                    requestHeaders = account.requestHeaders +
+                        ("User-Agent" to WebDavClient.USER_AGENT),
+                    sourceLabel = "阿里云盘"
+                )
+            }
+        }
+        VideoSourceType.LOCAL -> error("本地文件无需网盘缓存")
     }
 
     fun closePlayer() {

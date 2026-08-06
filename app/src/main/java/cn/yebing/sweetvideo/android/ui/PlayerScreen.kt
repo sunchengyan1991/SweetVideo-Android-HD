@@ -157,7 +157,7 @@ fun PlayerScreen(
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var activeVideo by remember(video.uri) { mutableStateOf(video) }
-    val player = remember {
+    val player = remember(video.sourceType, video.remoteAccountId, video.requestHeaders) {
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
@@ -168,7 +168,14 @@ fun PlayerScreen(
             )
             .setTsExtractorTimestampSearchBytes(32 * 1024 * 1024)
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("pan.baidu.com")
+            .setUserAgent(
+                if (video.sourceType == VideoSourceType.ALIYUN_WEBDAV) {
+                    "SweetVideo-Android/1.0 WebDAV"
+                } else {
+                    "pan.baidu.com"
+                }
+            )
+            .setDefaultRequestProperties(video.requestHeaders)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(60_000)
@@ -1368,7 +1375,7 @@ internal fun cloudPlaybackRecoveryPosition(
 }
 
 internal fun usesRemoteCloudStreaming(video: VideoItem): Boolean {
-    if (video.sourceType != VideoSourceType.BAIDU_NETDISK) return false
+    if (video.sourceType == VideoSourceType.LOCAL) return false
     val playbackUri = video.playbackUri?.trim().orEmpty()
     return playbackUri.startsWith("http://", ignoreCase = true) ||
         playbackUri.startsWith("https://", ignoreCase = true)

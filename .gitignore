@@ -11,3 +11,12 @@ dist/
 *.keystore
 keystore.properties
 .DS_Store
+
+# Reproducible source inputs for the embedded OpenList AAR.
+!third_party/openlist/build/
+!third_party/openlist/build/go.mod
+!third_party/openlist/build/go.sum
+!third_party/openlist/public/
+!third_party/openlist/public/dist/
+!third_party/openlist/public/dist/index.html
+!third_party/openlist/public/dist/VERSION
