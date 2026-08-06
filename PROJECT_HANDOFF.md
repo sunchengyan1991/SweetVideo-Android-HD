@@ -3,11 +3,10 @@
 > 快照日期：2026-08-06
 > 项目目录：/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> Git：发布分支 `codex/cloud-thumbnail-fix` 已通过 PR #5 合并到 `main`（`d607da4`）
-> App：1.10.0-hd（versionCode 17，待正式发布）
-> 发布：GitHub Release `v1.9.2`，附件 `SweetVideo-HD-v1.9.2.apk`
-> 开发分支：`codex/aliyun-webdav`，待合并至 `main` 并发布 v1.10.0
-> 状态：v1.9.2 已正式发布；其上的阿里云盘功能、缓存速度优化已由用户真机验收通过，待重新构建、签名校验、提交、推送和正式 Release。
+> Git：`codex/aliyun-webdav` 已通过 PR #6 合并到 `main`（`a942ecf`）
+> App：1.10.0-hd（versionCode 17）
+> 发布：GitHub Release `v1.10.0` 待创建，附件 `SweetVideo-HD-v1.10.0.apk`
+> 状态：阿里云盘功能、缓存速度优化已由用户真机验收通过；v1.10.0 已完成完整构建、签名校验、源码合并，待上传正式 Release 附件。
 
 ## 1. 项目目标
 
@@ -198,6 +197,6 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home ./gradl
 - 不要恢复拖动文件夹排序；当前交互是长按文件夹后使用“向上移动/向下移动”。
 - 不删除或清空 outputs/、dist/、PROJECT_HANDOFF.md、local.properties 和其他现有用户文件。
 - 不执行 git reset --hard、checkout 丢改动、清理未跟踪文件等破坏性操作。
-- `outputs/` 仅存放候选或发布 APK，不纳入源码提交；发布附件由 GitHub Release 单独上传。
+- `outputs/` 仅存放候选或发布 APK，不纳入源码提交；GitHub Release 附件由本地已签名 APK 单独上传。
 - 保留 GPL-3.0、NOTICE、原作者“白细胞一般兵”和 QQ 群 973792610 的署名。
 - 发布说明和后续交接必须保留“手机已验收、平板新设备待复测”的事实边界。
