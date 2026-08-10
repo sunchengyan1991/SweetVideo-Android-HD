@@ -85,7 +85,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 ```
 
 - v1.11.0 验证结果：BUILD SUCCESSFUL，102 个 Gradle 任务完成；101/101 单元测试通过；Debug、未签名 Release 和 Lint 通过。日志仅有既有百度 WebView 弃用警告及 Platform-Tools 未安装/许可提示。
-- GitHub Release 已核验为非草稿、非预发布，标签和 `main` 均指向 `711b85e`；附件为 80,790,451 bytes，服务端 SHA-256 与本地一致。
+- GitHub Release 已核验为非草稿、非预发布，标签指向发布合并提交 `711b85e`；`main` 在其后追加交接文档提交。附件为 80,790,451 bytes，服务端 SHA-256 与本地一致。
 
 ### 2026-08-08 本地候选验证
 
