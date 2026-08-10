@@ -115,8 +115,20 @@ private val AUDIO_EXTENSIONS = setOf(
 enum class VideoSourceType {
     LOCAL,
     BAIDU_NETDISK,
-    ALIYUN_WEBDAV
+    ALIYUN_WEBDAV,
+    QUARK_TV
 }
+
+val VideoSourceType.isWebDav: Boolean
+    get() = this == VideoSourceType.ALIYUN_WEBDAV || this == VideoSourceType.QUARK_TV
+
+val VideoSourceType.cloudLabel: String
+    get() = when (this) {
+        VideoSourceType.BAIDU_NETDISK -> "百度网盘"
+        VideoSourceType.ALIYUN_WEBDAV -> "阿里云盘"
+        VideoSourceType.QUARK_TV -> "夸克网盘"
+        VideoSourceType.LOCAL -> "本地"
+    }
 
 fun formatDuration(durationMs: Long): String {
     if (durationMs <= 0) return "--:--"

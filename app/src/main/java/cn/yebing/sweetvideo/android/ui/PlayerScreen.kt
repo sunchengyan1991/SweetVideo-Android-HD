@@ -134,6 +134,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.isWebDav
 import cn.yebing.sweetvideo.android.model.formatDuration
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -169,7 +170,7 @@ fun PlayerScreen(
             .setTsExtractorTimestampSearchBytes(32 * 1024 * 1024)
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(
-                if (video.sourceType == VideoSourceType.ALIYUN_WEBDAV) {
+                if (video.sourceType.isWebDav) {
                     "SweetVideo-Android/1.0 WebDAV"
                 } else {
                     "pan.baidu.com"
@@ -225,10 +226,10 @@ fun PlayerScreen(
         )
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                60_000,
-                300_000,
-                8_000,
-                20_000
+                15_000,
+                90_000,
+                1_500,
+                4_000
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(120_000, true)
@@ -280,6 +281,7 @@ fun PlayerScreen(
     var lastReliablePosition by remember(video.uri) {
         mutableLongStateOf(video.positionMs.coerceAtLeast(0))
     }
+    var startupBufferingStartedAt by remember(video.uri) { mutableLongStateOf(0L) }
     val audioManager = remember {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -426,6 +428,16 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (
+                    playbackState == Player.STATE_BUFFERING &&
+                    player.currentPosition.coerceAtLeast(0) <= CLOUD_STARTUP_POSITION_LIMIT_MS
+                ) {
+                    if (startupBufferingStartedAt == 0L) {
+                        startupBufferingStartedAt = SystemClock.elapsedRealtime()
+                    }
+                } else if (playbackState == Player.STATE_READY) {
+                    startupBufferingStartedAt = 0L
+                }
                 duration = maxOf(
                     player.duration.takeIf { it > 1_000 } ?: 0,
                     activeVideo.durationMs,
@@ -535,6 +547,7 @@ fun PlayerScreen(
             activeVideo = video.copy(positionMs = resumeAt)
             playerSeekEnforcementAttempts = 0
             pendingCloudSeekStartedAt = SystemClock.elapsedRealtime()
+            startupBufferingStartedAt = SystemClock.elapsedRealtime()
             player.setMediaItem(mediaItemFor(activeVideo), resumeAt)
             player.prepare()
             player.playWhenReady = true
@@ -584,6 +597,27 @@ fun PlayerScreen(
                     CLOUD_SEEK_CONFIRM_TOLERANCE_MS
                 ) {
                     lastReliablePosition = observedPosition
+                }
+                if (
+                    shouldRetryCloudStartup(
+                        remoteStreaming = usesRemoteCloudStreaming(activeVideo),
+                        playbackState = player.playbackState,
+                        observedPositionMs = observedPosition,
+                        elapsedBufferingMs = if (startupBufferingStartedAt > 0) {
+                            SystemClock.elapsedRealtime() - startupBufferingStartedAt
+                        } else {
+                            0L
+                        }
+                    )
+                ) {
+                    startupBufferingStartedAt = SystemClock.elapsedRealtime()
+                    retryCloudPlaybackAt(
+                        cloudPlaybackRecoveryPosition(
+                            pendingSeekPositionMs = pendingCloudSeekPosition,
+                            uiPositionMs = currentPosition,
+                            playerPositionMs = observedPosition
+                        )
+                    )
                 }
             }
             duration = maxOf(
@@ -1453,6 +1487,16 @@ internal fun shouldRetryCloudSeekAfterFallback(
     abs(observedPositionMs - pendingSeekPositionMs) >
     CLOUD_SEEK_CONFIRM_TOLERANCE_MS
 
+internal fun shouldRetryCloudStartup(
+    remoteStreaming: Boolean,
+    playbackState: Int,
+    observedPositionMs: Long,
+    elapsedBufferingMs: Long
+): Boolean = remoteStreaming &&
+    playbackState == Player.STATE_BUFFERING &&
+    observedPositionMs <= CLOUD_STARTUP_POSITION_LIMIT_MS &&
+    elapsedBufferingMs >= CLOUD_STARTUP_RETRY_MS
+
 internal fun classifyPlayerGesture(
     startX: Float,
     startY: Float,
@@ -1536,6 +1580,8 @@ private const val CLOUD_SEEK_CONFIRM_WINDOW_MS = 10_000L
 private const val CLOUD_SEEK_FALLBACK_GRACE_MS = 2_500L
 private const val MAX_CLOUD_SEEK_RECOVERY_ATTEMPTS = 2
 private const val MAX_PLAYER_SEEK_ENFORCEMENT_ATTEMPTS = 3
+private const val CLOUD_STARTUP_POSITION_LIMIT_MS = 500L
+private const val CLOUD_STARTUP_RETRY_MS = 12_000L
 private const val SEEK_GESTURE_START_Y_FRACTION = 0.5f
 private const val GESTURE_DIRECTION_LOCK_RATIO = 1.2f
 private const val VERTICAL_GESTURE_SENSITIVITY = 1.8f

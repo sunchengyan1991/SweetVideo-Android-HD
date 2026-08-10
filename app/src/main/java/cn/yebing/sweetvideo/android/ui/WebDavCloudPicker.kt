@@ -1,17 +1,23 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class
+)
 
 package cn.yebing.sweetvideo.android.ui
 
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,7 +49,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,28 +62,57 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import cn.yebing.sweetvideo.android.cloud.webdav.WebDavAccount
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavClient
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavCloudFile
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavImportRequest
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavSessionStore
+import cn.yebing.sweetvideo.android.cloud.webdav.collapseWebDavDirectoryRoots
 import cn.yebing.sweetvideo.android.cloud.aliyun.AliyunOAuthClient
 import cn.yebing.sweetvideo.android.cloud.aliyun.ALIYUN_OAUTH_COOKIE_ORIGIN
 import cn.yebing.sweetvideo.android.cloud.aliyun.EmbeddedOpenListManager
+import cn.yebing.sweetvideo.android.cloud.aliyun.QuarkQrSession
 import cn.yebing.sweetvideo.android.cloud.aliyun.isAllowedAliyunAuthHost
 import cn.yebing.sweetvideo.android.cloud.aliyun.parseAliyunOAuthResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import cn.yebing.sweetvideo.android.model.VideoSourceType
+
+private enum class EmbeddedPickerProvider(
+    val label: String,
+    val sourceType: VideoSourceType
+) {
+    ALIYUN("阿里云盘", VideoSourceType.ALIYUN_WEBDAV),
+    QUARK("夸克网盘", VideoSourceType.QUARK_TV)
+}
 
 @Composable
 fun WebDavCloudPickerDialog(
     onDismiss: () -> Unit,
+    onConnected: () -> Unit = {},
+    onImport: (WebDavImportRequest) -> Unit
+) = EmbeddedCloudPickerDialog(EmbeddedPickerProvider.ALIYUN, onDismiss, onConnected, onImport)
+
+@Composable
+fun QuarkCloudPickerDialog(
+    onDismiss: () -> Unit,
+    onConnected: () -> Unit = {},
+    onImport: (WebDavImportRequest) -> Unit
+) = EmbeddedCloudPickerDialog(EmbeddedPickerProvider.QUARK, onDismiss, onConnected, onImport)
+
+@Composable
+private fun EmbeddedCloudPickerDialog(
+    provider: EmbeddedPickerProvider,
+    onDismiss: () -> Unit,
+    onConnected: () -> Unit,
     onImport: (WebDavImportRequest) -> Unit
 ) {
     val context = LocalContext.current
@@ -86,7 +120,15 @@ fun WebDavCloudPickerDialog(
     val client = remember { WebDavClient() }
     val openList = remember { EmbeddedOpenListManager(context.applicationContext) }
     val scope = rememberCoroutineScope()
-    var account by remember { mutableStateOf(openList.account()) }
+    var account by remember(provider) {
+        mutableStateOf(
+            if (provider == EmbeddedPickerProvider.QUARK) {
+                openList.quarkAccount()
+            } else {
+                openList.account()
+            }
+        )
+    }
     var editingAccount by remember { mutableStateOf(account == null) }
     var authorizing by remember { mutableStateOf(false) }
     var currentPath by remember { mutableStateOf("/") }
@@ -97,6 +139,7 @@ fun WebDavCloudPickerDialog(
     var importJob by remember { mutableStateOf<Job?>(null) }
     var progress by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var quarkSession by remember { mutableStateOf<QuarkQrSession?>(null) }
 
     fun load(path: String) {
         val active = account ?: return
@@ -110,9 +153,54 @@ fun WebDavCloudPickerDialog(
                     loading = false
                 }
                 .onFailure { failure ->
-                    error = failure.message ?: "阿里云盘目录加载失败"
+                    error = failure.message ?: "${provider.label}目录加载失败"
                     loading = false
                 }
+        }
+    }
+
+    fun startImport(
+        explicitFiles: Collection<WebDavCloudFile>,
+        directoryRoots: Collection<String>
+    ) {
+        val active = account ?: return
+        if (importing) return
+        importing = true
+        error = null
+        progress = "正在准备导入…"
+        importJob = scope.launch {
+            try {
+                val roots = collapseWebDavDirectoryRoots(directoryRoots)
+                val discovered = explicitFiles
+                    .filter { !it.isDirectory && it.isPlayableMedia }
+                    .associateByTo(linkedMapOf(), WebDavCloudFile::stableUri)
+                roots.forEachIndexed { index, root ->
+                    progress =
+                        "正在扫描 ${index + 1}/${roots.size} 个文件夹 · ${discovered.size} 个音视频"
+                    client.collectPlayableMedia(active, root).forEach { file ->
+                        discovered[file.stableUri] = file
+                    }
+                }
+                if (discovered.isEmpty()) {
+                    error = "所选项目中没有可导入的音视频"
+                } else {
+                    onImport(
+                        WebDavImportRequest(
+                            accountId = active.id,
+                            files = discovered.values.toList(),
+                            directoryRoots = roots,
+                            sourceType = provider.sourceType
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                progress = "已停止扫描"
+            } catch (failure: Exception) {
+                error = failure.message ?: "文件夹导入失败"
+            } finally {
+                importing = false
+                importJob = null
+            }
         }
     }
 
@@ -120,10 +208,50 @@ fun WebDavCloudPickerDialog(
         if (account != null && !editingAccount) load(currentPath)
     }
 
+    LaunchedEffect(provider, authorizing, quarkSession?.storageId) {
+        val session = quarkSession
+        if (provider != EmbeddedPickerProvider.QUARK || !authorizing || session == null) {
+            return@LaunchedEffect
+        }
+        repeat(90) {
+            delay(2_000)
+            val result = runCatching { openList.pollQuarkQrLogin(session) }
+            val connected = result.getOrNull()
+            if (connected != null) {
+                runCatching { client.test(connected) }
+                    .onSuccess {
+                        account = store.find(connected.id) ?: connected
+                        currentPath = "/"
+                        selected = emptyMap()
+                        authorizing = false
+                        quarkSession = null
+                        editingAccount = false
+                        loading = false
+                        onConnected()
+                    }
+                    .onFailure { failure ->
+                        error = failure.message ?: "夸克网盘连接测试失败"
+                        authorizing = false
+                        quarkSession = null
+                        loading = false
+                    }
+                return@LaunchedEffect
+            }
+            result.exceptionOrNull()?.message?.takeIf(String::isNotBlank)?.let { error = it }
+        }
+        error = "二维码已过期，请重新获取"
+        authorizing = false
+        quarkSession = null
+        loading = false
+    }
+
     BackHandler {
         when {
             importing -> importJob?.cancel()
-            authorizing -> authorizing = false
+            authorizing -> {
+                authorizing = false
+                quarkSession = null
+            }
             editingAccount && account != null -> editingAccount = false
             currentPath != "/" -> load(webDavParentPath(currentPath))
             else -> onDismiss()
@@ -143,7 +271,7 @@ fun WebDavCloudPickerDialog(
             modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.9f)
         ) {
             if (editingAccount) {
-                AliyunConnectionScreen(
+                if (provider == EmbeddedPickerProvider.ALIYUN) AliyunConnectionScreen(
                     connected = account != null,
                     authorizing = authorizing,
                     loading = loading,
@@ -172,6 +300,7 @@ fun WebDavCloudPickerDialog(
                                 loading = false
                                 CookieManager.getInstance().removeAllCookies(null)
                                 CookieManager.getInstance().flush()
+                                onConnected()
                             }.onFailure { failure ->
                                 authorizing = false
                                 error = failure.message ?: "阿里云盘连接失败"
@@ -197,6 +326,55 @@ fun WebDavCloudPickerDialog(
                                 }
                         }
                     }
+                ) else QuarkConnectionScreen(
+                    connected = account != null,
+                    authorizing = authorizing,
+                    loading = loading,
+                    error = error,
+                    qrImageBase64 = quarkSession?.qrImageBase64,
+                    onCancel = {
+                        if (account == null) onDismiss() else editingAccount = false
+                    },
+                    onCancelAuthorization = {
+                        authorizing = false
+                        quarkSession = null
+                    },
+                    onStartAuthorization = {
+                        if (loading) return@QuarkConnectionScreen
+                        loading = true
+                        error = null
+                        scope.launch {
+                            runCatching { openList.beginQuarkQrLogin() }
+                                .onSuccess { session ->
+                                    quarkSession = session
+                                    authorizing = true
+                                    loading = false
+                                    error = null
+                                }
+                                .onFailure { failure ->
+                                    error = failure.message ?: "夸克二维码获取失败"
+                                    loading = false
+                                }
+                        }
+                    },
+                    onDisconnect = {
+                        loading = true
+                        error = null
+                        scope.launch {
+                            runCatching { openList.disconnectQuark() }
+                                .onSuccess {
+                                    account = null
+                                    currentPath = "/"
+                                    files = emptyList()
+                                    selected = emptyMap()
+                                    loading = false
+                                }
+                                .onFailure { failure ->
+                                    error = failure.message ?: "解除夸克网盘连接失败"
+                                    loading = false
+                                }
+                        }
+                    }
                 )
             } else {
                 val active = account ?: return@Surface
@@ -214,7 +392,7 @@ fun WebDavCloudPickerDialog(
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
                         }
                         Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                            Text("阿里云盘", fontWeight = FontWeight.Bold)
+                            Text(provider.label, fontWeight = FontWeight.Bold)
                             Text(
                                 if (currentPath == "/") active.name else currentPath,
                                 style = MaterialTheme.typography.bodySmall,
@@ -230,6 +408,14 @@ fun WebDavCloudPickerDialog(
                             Icon(Icons.Rounded.Settings, "连接设置")
                         }
                     }
+                    HorizontalDivider()
+                    Text(
+                        "点击文件夹进入，长按可递归选择整个文件夹",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 8.dp)
+                    )
                     HorizontalDivider()
                     error?.let {
                         Text(
@@ -258,6 +444,17 @@ fun WebDavCloudPickerDialog(
                                             }
                                             selected = changed
                                         }
+                                    },
+                                    onLongClick = if (file.isDirectory) {
+                                        {
+                                            val changed = selected.toMutableMap()
+                                            if (changed.remove(file.stableUri) == null) {
+                                                changed[file.stableUri] = file
+                                            }
+                                            selected = changed
+                                        }
+                                    } else {
+                                        null
                                     }
                                 )
                             }
@@ -282,26 +479,7 @@ fun WebDavCloudPickerDialog(
                         OutlinedButton(
                             enabled = !loading && !importing,
                             onClick = {
-                                importing = true
-                                progress = "正在递归读取当前文件夹…"
-                                error = null
-                                importJob = scope.launch {
-                                    runCatching {
-                                        client.collectPlayableMedia(active, currentPath)
-                                    }.onSuccess { media ->
-                                        importing = false
-                                        onImport(
-                                            WebDavImportRequest(
-                                                accountId = active.id,
-                                                files = media,
-                                                directoryRoots = listOf(currentPath)
-                                            )
-                                        )
-                                    }.onFailure { failure ->
-                                        importing = false
-                                        error = failure.message ?: "文件夹导入失败"
-                                    }
-                                }
+                                startImport(emptyList(), listOf(currentPath))
                             },
                             modifier = Modifier.weight(1f)
                         ) {
@@ -310,11 +488,12 @@ fun WebDavCloudPickerDialog(
                         Button(
                             enabled = selected.isNotEmpty() && !importing,
                             onClick = {
-                                onImport(
-                                    WebDavImportRequest(
-                                        accountId = active.id,
-                                        files = selected.values.toList()
-                                    )
+                                val selection = selected.values.toList()
+                                startImport(
+                                    explicitFiles = selection.filterNot(WebDavCloudFile::isDirectory),
+                                    directoryRoots = selection
+                                        .filter(WebDavCloudFile::isDirectory)
+                                        .map(WebDavCloudFile::path)
                                 )
                             },
                             modifier = Modifier.weight(1f)
@@ -428,6 +607,158 @@ private fun AliyunConnectionScreen(
         }
     }
 }
+
+@Composable
+private fun QuarkConnectionScreen(
+    connected: Boolean,
+    authorizing: Boolean,
+    loading: Boolean,
+    error: String?,
+    qrImageBase64: String?,
+    onCancel: () -> Unit,
+    onCancelAuthorization: () -> Unit,
+    onStartAuthorization: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    if (authorizing) {
+        val qrBitmap = remember(qrImageBase64) {
+            qrImageBase64?.let(::decodeQuarkQrBitmap)
+        }
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(12.dp)
+            ) {
+                IconButton(onClick = onCancelAuthorization) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "取消扫码")
+                }
+                Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                    Text("夸克网盘扫码登录", fontWeight = FontWeight.Bold)
+                    Text(
+                        "请使用夸克 App 扫描二维码并确认登录",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            }
+            HorizontalDivider()
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp)
+            ) {
+                if (qrBitmap != null) {
+                    Surface(
+                        color = androidx.compose.ui.graphics.Color.White,
+                        shape = MaterialTheme.shapes.large
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "夸克登录二维码",
+                            modifier = Modifier.size(280.dp).padding(12.dp)
+                        )
+                    }
+                } else {
+                    Text("二维码解析失败，请重新获取", color = MaterialTheme.colorScheme.error)
+                }
+                Text("等待扫码确认…", fontWeight = FontWeight.Bold)
+                Text(
+                    "实验功能：使用逆向 QuarkTV 接口，可能随时失效或触发账号风控。授权码和刷新令牌会经 api.extscreen.com 的 HTTPS 服务交换，请优先使用测试账号。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            HorizontalDivider()
+            Row(
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                TextButton(onClick = onCancelAuthorization) { Text("取消") }
+                Button(onClick = onStartAuthorization, enabled = !loading) {
+                    Text("重新获取二维码")
+                }
+            }
+        }
+        return
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 18.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Cloud, null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text(
+                        "连接夸克网盘（实验）",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        if (connected) "夸克网盘已经连接，可重新扫码或解除连接。"
+                        else "使用夸克 App 扫码，不需要填写 WebDAV、Cookie 或 Token。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("实验功能说明", fontWeight = FontWeight.Bold)
+                    Text("• 扫码后可浏览、导入、播放和离线缓存\n• 不支持上传、删除或修改网盘文件\n• 接口可能失效，速度受账号权益限制")
+                    Text(
+                        "该功能并非夸克官方开放 API。登录令牌交换依赖第三方 api.extscreen.com；本版本已强制使用 HTTPS。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (connected) {
+                Spacer(Modifier.height(14.dp))
+                OutlinedButton(
+                    onClick = onDisconnect,
+                    enabled = !loading,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("解除夸克网盘连接") }
+            }
+            error?.let {
+                Text(
+                    it,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+            }
+        }
+        HorizontalDivider()
+        Row(
+            horizontalArrangement = Arrangement.End,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            TextButton(onClick = onCancel, enabled = !loading) { Text("取消") }
+            Button(enabled = !loading, onClick = onStartAuthorization) {
+                if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                else Text(if (connected) "重新扫码" else "扫码并连接")
+            }
+        }
+    }
+}
+
+private fun decodeQuarkQrBitmap(base64: String): Bitmap? = runCatching {
+    val bytes = Base64.decode(base64, Base64.DEFAULT)
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+}.getOrNull()
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -562,11 +893,15 @@ private fun AliyunAuthorizationWebView(
 private fun WebDavFileRow(
     file: WebDavCloudFile,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)?
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth().combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
             .padding(horizontal = 18.dp, vertical = 13.dp)
     ) {
         Icon(
@@ -581,7 +916,14 @@ private fun WebDavFileRow(
         )
         Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
             Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (!file.isDirectory) {
+            if (file.isDirectory) {
+                Text(
+                    if (selected) "已选择整个文件夹" else "长按选择整个文件夹",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
                 Text(
                     webDavSizeText(file.sizeBytes),
                     style = MaterialTheme.typography.bodySmall,
@@ -589,7 +931,7 @@ private fun WebDavFileRow(
                 )
             }
         }
-        if (!file.isDirectory && selected) {
+        if (selected) {
             Icon(Icons.Rounded.CheckCircle, "已选择", tint = MaterialTheme.colorScheme.primary)
         }
     }

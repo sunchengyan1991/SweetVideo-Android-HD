@@ -25,7 +25,9 @@ import cn.yebing.sweetvideo.android.ui.HomeScreen
 import cn.yebing.sweetvideo.android.ui.BaiduCloudPickerDialog
 import cn.yebing.sweetvideo.android.ui.PlayerScreen
 import cn.yebing.sweetvideo.android.ui.WebDavCloudPickerDialog
+import cn.yebing.sweetvideo.android.ui.QuarkCloudPickerDialog
 import cn.yebing.sweetvideo.android.ui.theme.SweetVideoTheme
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 
 @androidx.media3.common.util.UnstableApi
 class MainActivity : ComponentActivity() {
@@ -45,6 +47,7 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             var baiduPickerOpen by remember { mutableStateOf(false) }
             var webDavPickerOpen by remember { mutableStateOf(false) }
+            var quarkPickerOpen by remember { mutableStateOf(false) }
             var pendingCacheMoveUris by remember { mutableStateOf<Set<String>>(emptySet()) }
 
             LaunchedEffect(incomingVideoUri, state.isLoading) {
@@ -165,6 +168,7 @@ class MainActivity : ComponentActivity() {
                         onPickFolder = { pickFolder.launch(null) },
                         onPickBaiduNetdisk = { baiduPickerOpen = true },
                         onPickAliyunNetdisk = { webDavPickerOpen = true },
+                        onPickQuarkNetdisk = { quarkPickerOpen = true },
                         onCreateFolder = viewModel::createFolder,
                         onRenameFolder = viewModel::renameFolder,
                         onMoveFolder = viewModel::moveFolder,
@@ -220,8 +224,25 @@ class MainActivity : ComponentActivity() {
                     if (webDavPickerOpen) {
                         WebDavCloudPickerDialog(
                             onDismiss = { webDavPickerOpen = false },
+                            onConnected = {
+                                viewModel.onEmbeddedCloudReconnected(
+                                    VideoSourceType.ALIYUN_WEBDAV
+                                )
+                            },
                             onImport = { request ->
                                 webDavPickerOpen = false
+                                viewModel.addWebDavImport(request)
+                            }
+                        )
+                    }
+                    if (quarkPickerOpen) {
+                        QuarkCloudPickerDialog(
+                            onDismiss = { quarkPickerOpen = false },
+                            onConnected = {
+                                viewModel.onEmbeddedCloudReconnected(VideoSourceType.QUARK_TV)
+                            },
+                            onImport = { request ->
+                                quarkPickerOpen = false
                                 viewModel.addWebDavImport(request)
                             }
                         )

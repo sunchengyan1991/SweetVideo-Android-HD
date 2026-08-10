@@ -32,25 +32,30 @@ class WebDavClient(
     ): List<WebDavCloudFile> = withContext(Dispatchers.IO) {
         validateTransport(account)
         val normalizedPath = normalizeWebDavPath(path)
-        val url = playbackUrl(account, normalizedPath)
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
-            .header("Depth", "1")
-            .header("User-Agent", USER_AGENT)
-        account.requestHeaders.forEach(requestBuilder::header)
         try {
-            httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                if (response.code == 401 || response.code == 403) {
-                    throw WebDavException("WebDAV 账号或读取权限不正确")
+            var lastResponseCode = 404
+            directoryRequestUrls(account, normalizedPath).forEach { url ->
+                val requestBuilder = Request.Builder()
+                    .url(url)
+                    .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
+                    .header("Depth", "1")
+                    .header("User-Agent", USER_AGENT)
+                account.requestHeaders.forEach(requestBuilder::header)
+                httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    lastResponseCode = response.code
+                    if (response.code == 404) return@use
+                    if (response.code == 401 || response.code == 403) {
+                        throw WebDavException("WebDAV 账号或读取权限不正确")
+                    }
+                    if (response.code !in listOf(200, 207)) {
+                        throw WebDavException("WebDAV 目录加载失败（HTTP ${response.code}）")
+                    }
+                    val bytes = response.body?.bytes()
+                        ?: throw WebDavException("WebDAV 返回了空目录数据")
+                    return@withContext parseMultiStatus(bytes, account.id, normalizedPath)
                 }
-                if (response.code !in listOf(200, 207)) {
-                    throw WebDavException("WebDAV 目录加载失败（HTTP ${response.code}）")
-                }
-                val bytes = response.body?.bytes()
-                    ?: throw WebDavException("WebDAV 返回了空目录数据")
-                parseMultiStatus(bytes, account.id, normalizedPath)
             }
+            throw WebDavException("WebDAV 目录加载失败（HTTP $lastResponseCode）")
         } catch (error: WebDavException) {
             throw error
         } catch (error: Exception) {
@@ -94,27 +99,36 @@ class WebDavClient(
     ): WebDavDownloadLocation = withContext(Dispatchers.IO) {
         validateTransport(account)
         val sourceUrl = playbackUrl(account, path)
-        val request = Request.Builder()
-            .url(sourceUrl)
-            .head()
-            .header("User-Agent", USER_AGENT)
-            .apply { account.requestHeaders.forEach(::header) }
-            .build()
         try {
-            httpClient.newCall(request).execute().use { response ->
-                if (response.code == 401 || response.code == 403) {
-                    throw WebDavException("阿里云盘读取授权已失效，请重新连接")
+            var fallback = WebDavDownloadLocation(
+                url = sourceUrl,
+                requestHeaders = account.requestHeaders + ("Accept-Encoding" to "identity"),
+                isDirect = false
+            )
+            listOf(false, true).forEach { useRangeGet ->
+                val builder = Request.Builder()
+                    .url(sourceUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .apply { account.requestHeaders.forEach(::header) }
+                if (useRangeGet) builder.get().header("Range", "bytes=0-0") else builder.head()
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    if (response.code == 401 || response.code == 403) {
+                        throw WebDavException("阿里云盘读取授权已失效，请重新连接")
+                    }
+                    if (!useRangeGet && response.code == 405) return@use
+                    if (response.code !in 200..299 && response.code !in 300..399) {
+                        throw WebDavException("阿里云盘下载地址获取失败（HTTP ${response.code}）")
+                    }
+                    fallback = selectWebDavDownloadLocation(
+                        sourceUrl = sourceUrl,
+                        sourceHeaders = account.requestHeaders,
+                        responseCode = response.code,
+                        redirectLocation = response.header("Location")
+                    )
+                    if (fallback.isDirect || useRangeGet) return@withContext fallback
                 }
-                if (response.code !in 200..299 && response.code !in 300..399) {
-                    throw WebDavException("阿里云盘下载地址获取失败（HTTP ${response.code}）")
-                }
-                selectWebDavDownloadLocation(
-                    sourceUrl = sourceUrl,
-                    sourceHeaders = account.requestHeaders,
-                    responseCode = response.code,
-                    redirectLocation = response.header("Location")
-                )
             }
+            fallback
         } catch (error: WebDavException) {
             throw error
         } catch (error: Exception) {
@@ -124,38 +138,63 @@ class WebDavClient(
 
     suspend fun probeVideoMetadata(
         account: WebDavAccount,
-        file: WebDavCloudFile
+        file: WebDavCloudFile,
+        resolvedLocation: WebDavDownloadLocation? = null,
+        resolvedThumbnailUrl: String? = null
     ): WebDavVideoMetadata? = withContext(Dispatchers.IO) {
         if (!file.isVideo) return@withContext null
         validateTransport(account)
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(
-                playbackUrl(account, file.path),
-                account.requestHeaders + ("User-Agent" to USER_AGENT)
-            )
-            var width = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
-            )?.toIntOrNull() ?: 0
-            var height = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
-            )?.toIntOrNull() ?: 0
-            val rotation = retriever.extractMetadata(
-                MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
-            )?.toIntOrNull() ?: 0
-            if (rotation == 90 || rotation == 270) {
-                val originalWidth = width
-                width = height
-                height = originalWidth
+            val location = resolvedLocation
+                ?: runCatching { resolveDownloadLocation(account, file.path) }.getOrElse {
+                    WebDavDownloadLocation(
+                        url = playbackUrl(account, file.path),
+                        requestHeaders = account.requestHeaders,
+                        isDirect = false
+                    )
+                }
+            runCatching {
+                retriever.setDataSource(
+                    location.url,
+                    location.requestHeaders + ("User-Agent" to USER_AGENT)
+                )
+                var width = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+                )?.toIntOrNull() ?: 0
+                var height = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+                )?.toIntOrNull() ?: 0
+                val rotation = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                )?.toIntOrNull() ?: 0
+                if (rotation == 90 || rotation == 270) {
+                    val originalWidth = width
+                    width = height
+                    height = originalWidth
+                }
+                WebDavVideoMetadata(
+                    videoUri = file.stableUri,
+                    durationMs = retriever.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_DURATION
+                    )?.toLongOrNull() ?: 0,
+                    width = width,
+                    height = height,
+                    playbackUrl = location.url,
+                    requestHeaders = location.requestHeaders,
+                    thumbnailUrl = resolvedThumbnailUrl
+                )
+            }.getOrElse {
+                // A fresh direct URL is still useful for the card thumbnail and
+                // immediate playback even when the platform metadata parser
+                // cannot inspect this particular container.
+                WebDavVideoMetadata(
+                    videoUri = file.stableUri,
+                    playbackUrl = location.url,
+                    requestHeaders = location.requestHeaders,
+                    thumbnailUrl = resolvedThumbnailUrl
+                )
             }
-            WebDavVideoMetadata(
-                videoUri = file.stableUri,
-                durationMs = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_DURATION
-                )?.toLongOrNull() ?: 0,
-                width = width,
-                height = height
-            ).takeIf { it.durationMs > 0 || (it.width > 0 && it.height > 0) }
         } finally {
             runCatching { retriever.release() }
         }
@@ -169,6 +208,12 @@ class WebDavClient(
                 URLEncoder.encode(segment, Charsets.UTF_8.name()).replace("+", "%20")
             }
         return account.normalizedBaseUrl + relative
+    }
+
+    internal fun directoryRequestUrls(account: WebDavAccount, path: String): List<String> {
+        val url = playbackUrl(account, path)
+        if (normalizeWebDavPath(path) == "/") return listOf(url)
+        return listOf("${url.trimEnd('/')}/", url.trimEnd('/')).distinct()
     }
 
     private fun validateTransport(account: WebDavAccount) {
@@ -225,9 +270,15 @@ class WebDavClient(
         )
     }
 
-    private fun decodeHrefPath(href: String): String {
-        val rawPath = runCatching { URI(href).rawPath }.getOrNull() ?: href.substringBefore('?')
-        return URLDecoder.decode(rawPath, Charsets.UTF_8.name())
+    internal fun decodeHrefPath(href: String): String {
+        val rawPath = runCatching { URI(href).rawPath }.getOrNull()
+            ?: href.substringBefore('?').substringBefore('#')
+        // URLDecoder implements HTML form semantics and normally turns '+'
+        // into a space. A WebDAV href is a URL path, where an unescaped '+' is
+        // a literal filename character, so protect it before percent-decoding.
+        return runCatching {
+            URLDecoder.decode(rawPath.replace("+", "%2B"), Charsets.UTF_8.name())
+        }.getOrDefault(rawPath)
     }
 
     private fun pathRelativeToDavRoot(decodedPath: String): String {

@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavAccount
+import cn.yebing.sweetvideo.android.cloud.webdav.WebDavDownloadLocation
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavSessionStore
+import cn.yebing.sweetvideo.android.cloud.webdav.normalizeWebDavPath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -25,28 +27,54 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
     private val preferences = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val accountStore = WebDavSessionStore(appContext)
     private val mutex = GLOBAL_MUTEX
+    @Volatile private var cachedApi: OpenListApiClient? = null
+    @Volatile private var cachedApiPort: Int = -1
+    @Volatile private var cachedApiPassword: String? = null
 
     val isConfigured: Boolean
         get() = preferences.getBoolean(KEY_CONFIGURED, false)
 
-    suspend fun ensureStarted(): WebDavAccount = mutex.withLock {
+    val isQuarkConfigured: Boolean
+        get() = preferences.getBoolean(KEY_QUARK_CONFIGURED, false)
+
+    suspend fun ensureStarted(): WebDavAccount = ensureStarted(ACCOUNT_ID)
+
+    suspend fun ensureQuarkStarted(): WebDavAccount = ensureStarted(QUARK_ACCOUNT_ID)
+
+    suspend fun ensureStarted(accountId: String): WebDavAccount = mutex.withLock {
         withContext(Dispatchers.IO) {
-            val existing = accountStore.find(ACCOUNT_ID)
+            require(isEmbeddedAccountId(accountId)) { "不支持的内置网盘账号" }
+            val existing = accountStore.find(accountId)
+            val fallbackAccount = existing
+                ?: accountStore.find(ACCOUNT_ID)
+                ?: accountStore.find(QUARK_ACCOUNT_ID)
             val existingAdmin = accountStore.find(ADMIN_ACCOUNT_ID)
-            if (existing != null && existingAdmin != null && Openlistlib.isRunning("http")) {
+            val running = Openlistlib.isRunning("http")
+            if (running && existing != null && accountId in RUNTIME_READY_ACCOUNTS) {
                 return@withContext existing
             }
-
-            val port = resolvePort()
+            if (!running) RUNTIME_READY_ACCOUNTS.clear()
+            val port = if (running) {
+                fallbackAccount?.baseUrl?.let { java.net.URI(it).port }?.takeIf { it > 0 }
+                    ?: preferences.getInt(KEY_PORT, 0).takeIf { it in 1024..65535 }
+                    ?: error("内置 OpenList 端口信息已失效")
+            } else {
+                resolvePort()
+            }
             val adminPassword = existingAdmin?.password?.takeIf(String::isNotBlank)
-                ?: existing?.password?.takeIf(String::isNotBlank)
+                ?: fallbackAccount?.password?.takeIf(String::isNotBlank)
                 ?: randomPassword()
             val password = existing?.password?.takeIf(String::isNotBlank) ?: randomPassword()
+            val quark = accountId == QUARK_ACCOUNT_ID
             val account = WebDavAccount(
-                id = ACCOUNT_ID,
-                name = "阿里云盘",
+                id = accountId,
+                name = if (quark) "夸克网盘（实验）" else "阿里云盘",
                 baseUrl = "http://127.0.0.1:$port/dav/",
-                username = OpenListApiClient.READ_ONLY_USERNAME,
+                username = if (quark) {
+                    OpenListApiClient.QUARK_READ_ONLY_USERNAME
+                } else {
+                    OpenListApiClient.READ_ONLY_USERNAME
+                },
                 password = password,
                 allowInsecureHttp = true
             )
@@ -60,25 +88,65 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
                 )
             )
             accountStore.setCurrent(account.id)
-            prepareDataDirectory(port)
-
-            Openlistlib.setConfigData(dataDir.absolutePath)
-            Openlistlib.setConfigLogStd(false)
-            Openlistlib.setConfigDebug(false)
-            Openlistlib.init(this@EmbeddedOpenListManager, this@EmbeddedOpenListManager)
-            if (!Openlistlib.isRunning("http")) Openlistlib.start()
+            if (!running) {
+                prepareDataDirectory(port)
+                Openlistlib.setConfigData(dataDir.absolutePath)
+                Openlistlib.setConfigLogStd(false)
+                Openlistlib.setConfigDebug(false)
+                Openlistlib.init(this@EmbeddedOpenListManager, this@EmbeddedOpenListManager)
+                Openlistlib.start()
+            }
 
             val api = OpenListApiClient("http://127.0.0.1:$port", adminPassword)
             repeat(80) {
                 if (api.ping()) {
-                    Openlistlib.setAdminPassword(adminPassword)
-                    api.ensureReadOnlyUser(password)
+                    if (!running) Openlistlib.setAdminPassword(adminPassword)
+                    api.ensureReadOnlyUser(
+                        username = account.username,
+                        password = password,
+                        basePath = if (quark) {
+                            OpenListApiClient.QUARK_MOUNT_PATH
+                        } else {
+                            OpenListApiClient.ALIYUN_MOUNT_PATH
+                        }
+                    )
+                    if (quark) api.ensureQuarkStreamingMode()
+                    RUNTIME_READY_ACCOUNTS += accountId
                     return@withContext account
                 }
                 delay(125)
             }
             throw IllegalStateException(startError ?: "内置 OpenList 启动超时")
         }
+    }
+
+    suspend fun resolveMediaLocation(
+        accountId: String,
+        path: String
+    ): EmbeddedMediaLocation {
+        val account = ensureStarted(accountId)
+        val mountPath = if (accountId == QUARK_ACCOUNT_ID) {
+            OpenListApiClient.QUARK_MOUNT_PATH
+        } else {
+            OpenListApiClient.ALIYUN_MOUNT_PATH
+        }
+        val remotePath = normalizeWebDavPath(path)
+        val fullPath = if (remotePath == "/") mountPath else mountPath + remotePath
+        val link = apiFor(account).resolveDirectLink(fullPath)
+        val headers = if (accountId == QUARK_ACCOUNT_ID) {
+            link.requestHeaders + ("User-Agent" to OpenListApiClient.QUARK_TV_USER_AGENT)
+        } else {
+            link.requestHeaders
+        }
+        return EmbeddedMediaLocation(
+            account = account,
+            location = WebDavDownloadLocation(
+                url = link.url,
+                requestHeaders = headers,
+                isDirect = true
+            ),
+            thumbnailUrl = link.thumbnailUrl
+        )
     }
 
     suspend fun connect(refreshToken: String): WebDavAccount {
@@ -91,6 +159,29 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
             .configureAliyun(refreshToken)
         accountStore.setCurrent(account.id)
         preferences.edit().putBoolean(KEY_CONFIGURED, true).apply()
+        return account
+    }
+
+    internal suspend fun beginQuarkQrLogin(): QuarkQrSession {
+        val account = ensureQuarkStarted()
+        val port = requireNotNull(java.net.URI(account.baseUrl).port.takeIf { it > 0 })
+        val adminPassword = accountStore.find(ADMIN_ACCOUNT_ID)?.password
+            ?: error("内置 OpenList 管理凭据已失效")
+        preferences.edit().putBoolean(KEY_QUARK_CONFIGURED, false).apply()
+        return OpenListApiClient("http://127.0.0.1:$port", adminPassword)
+            .beginQuarkQrLogin()
+    }
+
+    internal suspend fun pollQuarkQrLogin(session: QuarkQrSession): WebDavAccount? {
+        val account = ensureQuarkStarted()
+        val port = requireNotNull(java.net.URI(account.baseUrl).port.takeIf { it > 0 })
+        val adminPassword = accountStore.find(ADMIN_ACCOUNT_ID)?.password
+            ?: error("内置 OpenList 管理凭据已失效")
+        val connected = OpenListApiClient("http://127.0.0.1:$port", adminPassword)
+            .pollQuarkQrLogin(session.storageId)
+        if (!connected) return null
+        preferences.edit().putBoolean(KEY_QUARK_CONFIGURED, true).apply()
+        accountStore.setCurrent(account.id)
         return account
     }
 
@@ -111,7 +202,30 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
         }
     }
 
+    suspend fun disconnectQuark() {
+        mutex.withLock {
+            val account = accountStore.find(QUARK_ACCOUNT_ID)
+            if (account != null) {
+                runCatching {
+                    val active = ensureStartedUnlocked(account)
+                    val port = java.net.URI(active.baseUrl).port
+                    val adminPassword = accountStore.find(ADMIN_ACCOUNT_ID)?.password
+                        ?: error("内置 OpenList 管理凭据已失效")
+                    OpenListApiClient("http://127.0.0.1:$port", adminPassword)
+                        .disconnectQuark()
+                }
+            }
+            preferences.edit().putBoolean(KEY_QUARK_CONFIGURED, false).apply()
+        }
+    }
+
     fun account(): WebDavAccount? = if (isConfigured) accountStore.find(ACCOUNT_ID) else null
+
+    fun quarkAccount(): WebDavAccount? = if (isQuarkConfigured) {
+        accountStore.find(QUARK_ACCOUNT_ID)
+    } else {
+        null
+    }
 
     private suspend fun ensureStartedUnlocked(account: WebDavAccount): WebDavAccount {
         if (Openlistlib.isRunning("http")) return account
@@ -128,12 +242,38 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
         repeat(80) {
             if (api.ping()) {
                 Openlistlib.setAdminPassword(adminPassword)
-                api.ensureReadOnlyUser(account.password)
+                api.ensureReadOnlyUser(
+                    username = account.username,
+                    password = account.password,
+                    basePath = if (account.id == QUARK_ACCOUNT_ID) {
+                        OpenListApiClient.QUARK_MOUNT_PATH
+                    } else {
+                        OpenListApiClient.ALIYUN_MOUNT_PATH
+                    }
+                )
+                RUNTIME_READY_ACCOUNTS += account.id
                 return account
             }
             delay(125)
         }
         throw IllegalStateException(startError ?: "内置 OpenList 启动超时")
+    }
+
+    @Synchronized
+    private fun apiFor(account: WebDavAccount): OpenListApiClient {
+        val port = java.net.URI(account.baseUrl).port
+        val adminPassword = accountStore.find(ADMIN_ACCOUNT_ID)?.password
+            ?: error("内置 OpenList 管理凭据已失效")
+        if (
+            cachedApi == null ||
+            cachedApiPort != port ||
+            cachedApiPassword != adminPassword
+        ) {
+            cachedApi = OpenListApiClient("http://127.0.0.1:$port", adminPassword)
+            cachedApiPort = port
+            cachedApiPassword = adminPassword
+        }
+        return requireNotNull(cachedApi)
     }
 
     private fun resolvePort(): Int {
@@ -211,13 +351,19 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
 
     companion object {
         const val ACCOUNT_ID = "sweetvideo-embedded-openlist-aliyun"
+        const val QUARK_ACCOUNT_ID = "sweetvideo-embedded-openlist-quark-tv"
         private const val ADMIN_ACCOUNT_ID = "sweetvideo-embedded-openlist-admin"
         private const val TAG = "EmbeddedOpenList"
         private const val PREFERENCES = "sweet_video_embedded_openlist"
         private const val KEY_CONFIGURED = "aliyun_configured"
+        private const val KEY_QUARK_CONFIGURED = "quark_tv_configured"
         private const val KEY_PORT = "http_port"
         private val GLOBAL_MUTEX = Mutex()
+        private val RUNTIME_READY_ACCOUNTS = mutableSetOf<String>()
         @Volatile private var startError: String? = null
+
+        fun isEmbeddedAccountId(accountId: String?): Boolean =
+            accountId == ACCOUNT_ID || accountId == QUARK_ACCOUNT_ID
 
         private fun randomPassword(): String {
             val bytes = ByteArray(32).also(SecureRandom()::nextBytes)
@@ -226,3 +372,9 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
 
     }
 }
+
+data class EmbeddedMediaLocation(
+    val account: WebDavAccount,
+    val location: WebDavDownloadLocation,
+    val thumbnailUrl: String? = null
+)

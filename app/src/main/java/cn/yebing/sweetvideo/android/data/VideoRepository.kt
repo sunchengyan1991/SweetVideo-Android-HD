@@ -329,7 +329,7 @@ class VideoRepository(private val context: Context) {
                 val stored = StoredEntry(
                     uri = file.stableUri,
                     folderId = destinationId,
-                    sourceType = VideoSourceType.ALIYUN_WEBDAV.name,
+                    sourceType = request.sourceType.name,
                     remoteAccountId = request.accountId,
                     remotePath = file.path,
                     sourceTitle = file.name,
@@ -408,7 +408,8 @@ class VideoRepository(private val context: Context) {
                 sourceDurationMs = metadata.durationMs.takeIf { it > 0 }
                     ?: entry.sourceDurationMs,
                 sourceWidth = metadata.width.takeIf { it > 0 } ?: entry.sourceWidth,
-                sourceHeight = metadata.height.takeIf { it > 0 } ?: entry.sourceHeight
+                sourceHeight = metadata.height.takeIf { it > 0 } ?: entry.sourceHeight,
+                thumbnailUrl = metadata.thumbnailUrl ?: entry.thumbnailUrl
             )
             if (updated != entry) {
                 entries[index] = updated
@@ -1210,6 +1211,7 @@ class VideoRepository(private val context: Context) {
         val isCloud: Boolean
             get() = sourceType == VideoSourceType.BAIDU_NETDISK.name ||
                 sourceType == VideoSourceType.ALIYUN_WEBDAV.name ||
+                sourceType == VideoSourceType.QUARK_TV.name ||
                 uri.startsWith("baidupan://") ||
                 uri.startsWith("webdav://")
 
@@ -1228,10 +1230,10 @@ class VideoRepository(private val context: Context) {
             title = customTitle?.takeIf(String::isNotBlank)
                 ?: sourceTitle?.takeIf(String::isNotBlank)
                 ?: remotePath?.substringAfterLast('/')
-                ?: if (resolvedSourceType == VideoSourceType.ALIYUN_WEBDAV) {
-                    "阿里云盘媒体"
-                } else {
-                    "百度网盘媒体"
+                ?: when (resolvedSourceType) {
+                    VideoSourceType.ALIYUN_WEBDAV -> "阿里云盘媒体"
+                    VideoSourceType.QUARK_TV -> "夸克网盘媒体"
+                    else -> "百度网盘媒体"
                 },
             durationMs = sourceDurationMs,
             width = sourceWidth,

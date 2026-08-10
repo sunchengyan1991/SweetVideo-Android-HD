@@ -174,6 +174,7 @@ import cn.yebing.sweetvideo.android.model.HOME_FOLDER_ID
 import cn.yebing.sweetvideo.android.model.LibraryFolder
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.cloudLabel
 import cn.yebing.sweetvideo.android.ui.theme.SweetTag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -208,6 +209,7 @@ fun HomeScreen(
     onPickFolder: () -> Unit,
     onPickBaiduNetdisk: () -> Unit,
     onPickAliyunNetdisk: () -> Unit,
+    onPickQuarkNetdisk: () -> Unit,
     onCreateFolder: (String, String?) -> Unit,
     onRenameFolder: (String, String) -> Unit,
     onMoveFolder: (String, String?) -> Unit,
@@ -479,6 +481,10 @@ fun HomeScreen(
                 onPickAliyunNetdisk = {
                     importOptionsOpen = false
                     onPickAliyunNetdisk()
+                },
+                onPickQuarkNetdisk = {
+                    importOptionsOpen = false
+                    onPickQuarkNetdisk()
                 }
             )
         }
@@ -777,7 +783,8 @@ private fun ImportOptionsSheet(
     onPickAudio: () -> Unit,
     onPickFolder: () -> Unit,
     onPickBaiduNetdisk: () -> Unit,
-    onPickAliyunNetdisk: () -> Unit
+    onPickAliyunNetdisk: () -> Unit,
+    onPickQuarkNetdisk: () -> Unit
 ) {
     GlassDialog(onDismissRequest = onDismiss) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -821,8 +828,14 @@ private fun ImportOptionsSheet(
             SheetAction(
                 Icons.Rounded.Cloud,
                 "从阿里云盘添加",
-                "通过自己的 OpenList/AList WebDAV 连接，无需开发者账号",
+                "使用阿里云盘授权页连接，无需手动配置 WebDAV",
                 onClick = onPickAliyunNetdisk
+            )
+            SheetAction(
+                Icons.Rounded.Cloud,
+                "从夸克网盘添加（实验）",
+                "使用夸克 App 扫码登录，不需要 WebDAV、Cookie 或 Token",
+                onClick = onPickQuarkNetdisk
             )
             Spacer(Modifier.height(20.dp))
         }
@@ -921,13 +934,10 @@ private fun VideoActionSheet(
                     "点击删除本地缓存，网盘源文件不会受影响"
                 ) { dismissThen(onRemoveCache) }
                 OfflineCacheState.QUEUED, OfflineCacheState.DOWNLOADING -> {
-                    val progress = cacheStatus.progress
-                        ?.let { "${(it * 100).toInt()}%" }
-                        ?: "等待下载"
                     SheetAction(
                         Icons.Rounded.Download,
                         "正在离线缓存",
-                        "$progress · 点击取消"
+                        "${cacheProgressText(cacheStatus)} · 点击取消"
                     ) { dismissThen(onCancelCache) }
                 }
                 OfflineCacheState.FAILED -> SheetAction(
@@ -1207,11 +1217,7 @@ private fun VideoDetailsDialog(video: VideoItem, onDismiss: () -> Unit) {
                 DetailRow(
                     "源位置",
                     if (video.sourceType != VideoSourceType.LOCAL) {
-                        val source = if (video.sourceType == VideoSourceType.ALIYUN_WEBDAV) {
-                            "阿里云盘"
-                        } else {
-                            "百度网盘"
-                        }
+                        val source = video.sourceType.cloudLabel
                         "$source ${video.remotePath.orEmpty()}"
                     } else {
                         Uri.parse(video.uri).lastPathSegment ?: video.uri
@@ -3001,9 +3007,8 @@ private fun DenseVideoItem(
                         text = when (cacheStatus.state) {
                             OfflineCacheState.CACHED ->
                                 "已离线缓存 · ${formatFileSize(cacheStatus.downloadedBytes)}"
-                            OfflineCacheState.DOWNLOADING -> cacheStatus.progress
-                                ?.let { "缓存中 ${(it * 100).toInt()}%" }
-                                ?: "缓存中"
+                            OfflineCacheState.DOWNLOADING ->
+                                "缓存中 ${cacheProgressText(cacheStatus)}"
                             OfflineCacheState.QUEUED -> "等待缓存"
                             OfflineCacheState.FAILED -> "缓存失败"
                         },
@@ -3119,7 +3124,7 @@ private fun VideoThumbnail(
                     THUMBNAIL_HEIGHT
                 )?.let { return@decode it }
                 video.thumbnailUrl?.let { value ->
-                    downloadThumbnail(value)?.let { bytes ->
+                    downloadThumbnail(value, video.requestHeaders)?.let { bytes ->
                         decodeSampledBitmap(
                             bytes,
                             THUMBNAIL_WIDTH,
@@ -3181,6 +3186,7 @@ private const val THUMBNAIL_WIDTH = 384
 private const val THUMBNAIL_HEIGHT = 216
 private const val MAX_THUMBNAIL_DOWNLOAD_BYTES = 5 * 1024 * 1024
 private const val THUMBNAIL_CACHE_DIRECTORY = "video_thumbnails"
+private const val THUMBNAIL_CACHE_VERSION = 2
 private const val THUMBNAIL_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
 
@@ -3206,14 +3212,16 @@ internal fun thumbnailVideoSources(
     if (video.sourceType == VideoSourceType.LOCAL) addIfUsable(video.uri)
 }
 
-private fun downloadThumbnail(value: String): ByteArray? = runCatching {
+private fun downloadThumbnail(
+    value: String,
+    requestHeaders: Map<String, String> = emptyMap()
+): ByteArray? = runCatching {
     val connection = URL(value).openConnection() as HttpURLConnection
     try {
         connection.connectTimeout = 10_000
         connection.readTimeout = 15_000
         connection.instanceFollowRedirects = true
-        connection.setRequestProperty("User-Agent", THUMBNAIL_USER_AGENT)
-        connection.setRequestProperty("Referer", "https://pan.baidu.com/")
+        thumbnailNetworkHeaders(value, requestHeaders).forEach(connection::setRequestProperty)
         if (connection.responseCode !in 200..299) return@runCatching null
         connection.inputStream.use {
             val output = ByteArrayOutputStream()
@@ -3232,6 +3240,17 @@ private fun downloadThumbnail(value: String): ByteArray? = runCatching {
     }
 }.getOrNull()
 
+internal fun thumbnailNetworkHeaders(
+    source: String,
+    requestHeaders: Map<String, String>
+): Map<String, String> = buildMap {
+    put("User-Agent", THUMBNAIL_USER_AGENT)
+    if (source.contains("baidu", ignoreCase = true)) {
+        put("Referer", "https://pan.baidu.com/")
+    }
+    putAll(requestHeaders)
+}
+
 private fun decodeVideoFrame(
     context: android.content.Context,
     source: String,
@@ -3243,18 +3262,17 @@ private fun decodeVideoFrame(
         when (uri.scheme?.lowercase(Locale.ROOT)) {
             "http", "https" -> retriever.setDataSource(
                 source,
-                mapOf(
-                    "User-Agent" to THUMBNAIL_USER_AGENT,
-                    "Referer" to "https://pan.baidu.com/"
-                ) + requestHeaders
+                thumbnailNetworkHeaders(source, requestHeaders)
             )
             "file" -> retriever.setDataSource(uri.path ?: source)
             null, "" -> retriever.setDataSource(source)
             else -> retriever.setDataSource(context, uri)
         }
-        var frame: Bitmap? = null
-        for (timeUs in THUMBNAIL_FRAME_TIMES_US) {
-            frame = runCatching {
+        val durationMs = retriever.extractMetadata(
+            MediaMetadataRetriever.METADATA_KEY_DURATION
+        )?.toLongOrNull() ?: 0L
+        for (timeUs in thumbnailFrameTimesUs(durationMs)) {
+            val frame = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     retriever.getScaledFrameAtTime(
                         timeUs,
@@ -3269,9 +3287,10 @@ private fun decodeVideoFrame(
                     )?.scaledToFit(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
                 }
             }.getOrNull()
-            if (frame != null) break
+            if (frame != null && !isMostlyBlackThumbnail(frame)) return frame
+            frame?.recycle()
         }
-        frame
+        null
     } catch (_: Exception) {
         null
     } finally {
@@ -3279,11 +3298,38 @@ private fun decodeVideoFrame(
     }
 }
 
-private val THUMBNAIL_FRAME_TIMES_US = longArrayOf(1_000_000L, 500_000L, 0L)
+internal fun thumbnailFrameTimesUs(durationMs: Long): List<Long> {
+    val durationUs = durationMs.coerceAtLeast(0L) * 1_000L
+    return buildList {
+        if (durationUs > 0) {
+            add((durationUs * 8 / 100).coerceAtMost(30_000_000L))
+            add(durationUs * 3 / 100)
+        }
+        addAll(listOf(10_000_000L, 5_000_000L, 2_000_000L, 1_000_000L, 500_000L, 0L))
+    }.filter { durationUs <= 0 || it < durationUs }.distinct()
+}
+
+private fun isMostlyBlackThumbnail(bitmap: Bitmap): Boolean {
+    var dark = 0
+    var sampled = 0
+    val stepX = (bitmap.width / 12).coerceAtLeast(1)
+    val stepY = (bitmap.height / 8).coerceAtLeast(1)
+    for (y in 0 until bitmap.height step stepY) {
+        for (x in 0 until bitmap.width step stepX) {
+            val pixel = bitmap.getPixel(x, y)
+            val red = pixel shr 16 and 0xFF
+            val green = pixel shr 8 and 0xFF
+            val blue = pixel and 0xFF
+            if ((red * 3 + green * 6 + blue) / 10 < 18) dark++
+            sampled++
+        }
+    }
+    return sampled > 0 && dark * 100 / sampled >= 92
+}
 
 private fun thumbnailDiskCacheFile(cacheDir: File, videoUri: String): File {
     val digest = MessageDigest.getInstance("SHA-256")
-        .digest(videoUri.toByteArray(Charsets.UTF_8))
+        .digest("$THUMBNAIL_CACHE_VERSION:$videoUri".toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
     return File(File(cacheDir, THUMBNAIL_CACHE_DIRECTORY), "$digest.jpg")
 }
@@ -3854,6 +3900,16 @@ private fun CacheFilesContent(
             }
         )
     }
+}
+
+internal fun cacheProgressText(status: OfflineCacheStatus): String {
+    val downloaded = status.downloadedBytes.coerceAtLeast(0L)
+    val total = status.totalBytes.coerceAtLeast(0L)
+    if (downloaded <= 0L) return if (total > 0L) "0%" else "等待下载"
+    if (total <= 0L) return "已下载 ${formatFileSize(downloaded)}"
+    val percentage = downloaded.toDouble() * 100.0 / total.toDouble()
+    val label = if (percentage < 1.0) "<1%" else "${percentage.toInt().coerceAtMost(100)}%"
+    return "$label · ${formatFileSize(downloaded)} / ${formatFileSize(total)}"
 }
 
 private fun formatFileSize(bytes: Long): String = when {

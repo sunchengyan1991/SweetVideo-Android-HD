@@ -206,6 +206,27 @@ class SweetVideoUiStateTest {
     }
 
     @Test
+    fun mountedVideoWithMetadataStillResolvesFreshThumbnailSource() {
+        val video = VideoItem(
+            uri = "webdav://file/stable",
+            title = "lesson.mp4",
+            durationMs = 60_000,
+            width = 1920,
+            height = 1080,
+            sourceType = VideoSourceType.QUARK_TV,
+            remoteAccountId = "sweetvideo-embedded-openlist-quark-tv",
+            remotePath = "/lesson.mp4"
+        )
+
+        assertTrue(shouldRefreshWebDavVideoMetadata(video))
+        assertFalse(
+            shouldRefreshWebDavVideoMetadata(
+                video.copy(thumbnailSourceUri = "https://cdn.example.com/lesson.mp4")
+            )
+        )
+    }
+
+    @Test
     fun cloudAudioDoesNotRequestVideoResolutionProbe() {
         val audio = VideoItem(
             uri = "baidupan://file/84",
