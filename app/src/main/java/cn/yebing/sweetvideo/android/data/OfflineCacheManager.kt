@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.isWebDav
 import cn.yebing.sweetvideo.android.model.resolutionTagFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -132,7 +133,7 @@ class OfflineCacheManager(
                 video.remoteFileId == null
             ) return@withLock false
             if (
-                video.sourceType == VideoSourceType.ALIYUN_WEBDAV &&
+                video.sourceType.isWebDav &&
                 (video.remoteAccountId.isNullOrBlank() || video.remotePath.isNullOrBlank())
             ) return@withLock false
             val tasks = readTasks().toMutableList()
@@ -161,6 +162,72 @@ class OfflineCacheManager(
             writeTasks(tasks)
             publishStatuses(tasks)
             true
+        }
+    }
+
+    suspend fun retryFailed(sourceType: VideoSourceType): Int = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            val now = System.currentTimeMillis()
+            val tasks = readTasks().toMutableList()
+            var restored = 0
+            tasks.indices.forEach { index ->
+                val task = tasks[index]
+                if (task.sourceType == sourceType && task.state == OfflineCacheState.FAILED) {
+                    tasks[index] = task.copy(
+                        downloadId = null,
+                        state = OfflineCacheState.QUEUED,
+                        attempts = 0,
+                        updatedAt = now,
+                        lastProgressAt = now,
+                        nextAttemptAt = 0,
+                        message = "账号已重新连接，正在恢复缓存"
+                    )
+                    restored++
+                }
+            }
+            if (restored > 0) {
+                writeTasks(tasks)
+                publishStatuses(tasks)
+            }
+            reconcileLocked()
+            restored
+        }
+    }
+
+    /**
+     * Re-resolve unfinished transfers after a provider changes its media route. A partial
+     * original file cannot be resumed safely against a transcoded representation; completed
+     * offline files are stored separately and remain untouched.
+     */
+    suspend fun restartIncomplete(sourceType: VideoSourceType): Int = withContext(Dispatchers.IO) {
+        queueMutex.withLock {
+            val now = System.currentTimeMillis()
+            val tasks = readTasks().toMutableList()
+            var restarted = 0
+            tasks.indices.forEach { index ->
+                val task = tasks[index]
+                if (task.sourceType != sourceType) return@forEach
+                task.downloadId?.let { runCatching { downloadManager.remove(it) } }
+                deleteIncompleteDestination(task.path)
+                tasks[index] = task.copy(
+                    downloadId = null,
+                    state = OfflineCacheState.QUEUED,
+                    downloadedBytes = 0,
+                    totalBytes = 0,
+                    attempts = 0,
+                    updatedAt = now,
+                    lastProgressAt = now,
+                    nextAttemptAt = 0,
+                    message = "下载线路已优化，正在重新开始缓存"
+                )
+                restarted++
+            }
+            if (restarted > 0) {
+                writeTasks(tasks)
+                publishStatuses(tasks)
+                reconcileLocked()
+            }
+            restarted
         }
     }
 
@@ -1003,7 +1070,7 @@ class OfflineCacheManager(
         if (videoUri.isBlank()) return null
         if (sourceType == VideoSourceType.BAIDU_NETDISK && remoteFileId == null) return null
         if (
-            sourceType == VideoSourceType.ALIYUN_WEBDAV &&
+            sourceType.isWebDav &&
             (remoteAccountId == null || remotePath == null)
         ) return null
         val now = System.currentTimeMillis()

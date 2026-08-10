@@ -1,0 +1,67 @@
+diff --git a/drivers/quark_uc_tv/meta.go b/drivers/quark_uc_tv/meta.go
+index c1e871d..07508fa 100644
+--- a/drivers/quark_uc_tv/meta.go
++++ b/drivers/quark_uc_tv/meta.go
+@@ -44,7 +44,7 @@ func init() {
+ 				signKey:  "kw2dvtd7p4t3pjl2d9ed9yc8yej8kw2d",
+ 				appVer:   "1.8.2.2",
+ 				channel:  "GENERAL",
+-				codeApi:  "http://api.extscreen.com/quarkdrive",
++				codeApi:  "https://api.extscreen.com/quarkdrive",
+ 			},
+ 		}
+ 	})
+@@ -62,7 +62,7 @@ func init() {
+ 				signKey:  "l3srvtd7p42l0d0x1u8d7yc8ye9kki4d",
+ 				appVer:   "1.7.2.2",
+ 				channel:  "UCTVOFFICIALWEB",
+-				codeApi:  "http://api.extscreen.com/ucdrive",
++				codeApi:  "https://api.extscreen.com/ucdrive",
+ 			},
+ 		}
+ 	})
+diff --git a/drivers/quark_uc_tv/types.go b/drivers/quark_uc_tv/types.go
+index b8e04f1..04ab52d 100644
+--- a/drivers/quark_uc_tv/types.go
++++ b/drivers/quark_uc_tv/types.go
+@@ -82,7 +82,12 @@ func (f *Files) GetPath() string {
+ 	return ""
+ }
+ 
++func (f *Files) Thumb() string {
++	return f.ThumbnailURL
++}
++
+ var _ model.Obj = (*Files)(nil)
++var _ model.Thumb = (*Files)(nil)
+ 
+ type FilesData struct {
+ 	CommonRsp
+diff --git a/drivers/quark_uc_tv/util.go b/drivers/quark_uc_tv/util.go
+index c0da6eb..57b77b5 100644
+--- a/drivers/quark_uc_tv/util.go
++++ b/drivers/quark_uc_tv/util.go
+@@ -237,6 +237,23 @@ func (d *QuarkUCTV) getTranscodingLink(ctx context.Context, file model.Obj) (*mo
+ 		return nil, err
+ 	}
+ 
++	// Quark does not guarantee that video_info is ordered by quality. Prefer its
++	// 1080p-class stream, then progressively lighter streams. This avoids both a
++	// random 4K source that rebuffers on ordinary networks and an accidental low
++	// quality first entry.
++	preferredResolutions := []string{"super", "high", "normal", "low", "2k", "4k"}
++	for _, resolution := range preferredResolutions {
++		for _, info := range fileLink.Data.VideoInfo {
++			if info.URL != "" && info.Resolution == resolution {
++				return &model.Link{
++					URL:           info.URL,
++					ContentLength: info.Size,
++					Concurrency:   3,
++					PartSize:      10 * utils.MB,
++				}, nil
++			}
++		}
++	}
+ 	for _, info := range fileLink.Data.VideoInfo {
+ 		if info.URL != "" {
+ 			return &model.Link{

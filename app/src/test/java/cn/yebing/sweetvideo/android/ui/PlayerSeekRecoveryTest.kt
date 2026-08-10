@@ -2,10 +2,46 @@ package cn.yebing.sweetvideo.android.ui
 
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PlayerSeekRecoveryTest {
+    @Test
+    fun stalledCloudStartupRequestsFreshDirectUrl() {
+        assertEquals(
+            true,
+            shouldRetryCloudStartup(
+                remoteStreaming = true,
+                playbackState = Player.STATE_BUFFERING,
+                observedPositionMs = 0,
+                elapsedBufferingMs = 12_500
+            )
+        )
+    }
+
+    @Test
+    fun localOrShortBufferingDoesNotRefreshCloudUrl() {
+        assertEquals(
+            false,
+            shouldRetryCloudStartup(
+                remoteStreaming = false,
+                playbackState = Player.STATE_BUFFERING,
+                observedPositionMs = 0,
+                elapsedBufferingMs = 30_000
+            )
+        )
+        assertEquals(
+            false,
+            shouldRetryCloudStartup(
+                remoteStreaming = true,
+                playbackState = Player.STATE_BUFFERING,
+                observedPositionMs = 0,
+                elapsedBufferingMs = 5_000
+            )
+        )
+    }
+
     @Test
     fun pendingCloudSeekWinsWhenPlayerFallsBackToZero() {
         assertEquals(

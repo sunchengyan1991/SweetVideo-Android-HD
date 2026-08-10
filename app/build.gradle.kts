@@ -25,8 +25,8 @@ android {
         applicationId = "cn.yebing.sweetvideo.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.10.0-hd"
+        versionCode = 18
+        versionName = "1.11.0-hd"
         ndk {
             abiFilters += "arm64-v8a"
         }

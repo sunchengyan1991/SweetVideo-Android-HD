@@ -10,6 +10,7 @@ import cn.yebing.sweetvideo.android.cloud.webdav.WebDavClient
 import cn.yebing.sweetvideo.android.cloud.webdav.WebDavSessionStore
 import cn.yebing.sweetvideo.android.cloud.aliyun.EmbeddedOpenListManager
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.cloudLabel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,33 +44,39 @@ class OfflineCacheQueueReceiver : BroadcastReceiver() {
                                 ),
                                 sourceLabel = "百度网盘"
                             )
-                            VideoSourceType.ALIYUN_WEBDAV -> {
-                                val embedded = identity.remoteAccountId ==
-                                    EmbeddedOpenListManager.ACCOUNT_ID
-                                val account = if (embedded) {
-                                    embeddedOpenList.ensureStarted()
-                                } else {
-                                    webDavStore.find(identity.remoteAccountId)
-                                        ?: error("阿里云盘连接信息已失效")
-                                }
+                            VideoSourceType.ALIYUN_WEBDAV, VideoSourceType.QUARK_TV -> {
+                                val source = identity.sourceType.cloudLabel
+                                val embedded = EmbeddedOpenListManager.isEmbeddedAccountId(
+                                    identity.remoteAccountId
+                                )
                                 val path = requireNotNull(identity.remotePath)
                                 if (embedded) {
-                                    val location = webDavClient.resolveDownloadLocation(
-                                        account,
+                                    val location = embeddedOpenList.resolveMediaLocation(
+                                        requireNotNull(identity.remoteAccountId),
                                         path
-                                    )
+                                    ).location
                                     CloudDownloadLocation(
                                         url = location.url,
-                                        requestHeaders = location.requestHeaders +
-                                            ("User-Agent" to WebDavClient.USER_AGENT),
-                                        sourceLabel = "阿里云盘"
+                                        requestHeaders = if (
+                                            location.requestHeaders.keys.any {
+                                                it.equals("User-Agent", ignoreCase = true)
+                                            }
+                                        ) {
+                                            location.requestHeaders
+                                        } else {
+                                            location.requestHeaders +
+                                                ("User-Agent" to WebDavClient.USER_AGENT)
+                                        },
+                                        sourceLabel = source
                                     )
                                 } else {
+                                    val account = webDavStore.find(identity.remoteAccountId)
+                                        ?: error("${source}连接信息已失效")
                                     CloudDownloadLocation(
                                         url = webDavClient.playbackUrl(account, path),
                                         requestHeaders = account.requestHeaders +
                                             ("User-Agent" to WebDavClient.USER_AGENT),
-                                        sourceLabel = "阿里云盘"
+                                        sourceLabel = source
                                     )
                                 }
                             }

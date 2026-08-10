@@ -1,5 +1,6 @@
 package cn.yebing.sweetvideo.android.cloud.webdav
 
+import cn.yebing.sweetvideo.android.model.VideoSourceType
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -70,14 +71,18 @@ data class WebDavCloudFile(
 data class WebDavImportRequest(
     val accountId: String,
     val files: List<WebDavCloudFile>,
-    val directoryRoots: List<String> = emptyList()
+    val directoryRoots: List<String> = emptyList(),
+    val sourceType: VideoSourceType = VideoSourceType.ALIYUN_WEBDAV
 )
 
 data class WebDavVideoMetadata(
     val videoUri: String,
     val durationMs: Long = 0,
     val width: Int = 0,
-    val height: Int = 0
+    val height: Int = 0,
+    val playbackUrl: String? = null,
+    val requestHeaders: Map<String, String> = emptyMap(),
+    val thumbnailUrl: String? = null
 )
 
 data class WebDavDownloadLocation(
@@ -113,6 +118,20 @@ internal fun normalizeWebDavBaseUrl(value: String): String {
 internal fun normalizeWebDavPath(value: String): String {
     val clean = value.trim().replace('\\', '/').trim('/')
     return if (clean.isBlank()) "/" else "/$clean"
+}
+
+internal fun collapseWebDavDirectoryRoots(paths: Collection<String>): List<String> {
+    val roots = paths.map(::normalizeWebDavPath).distinct().sortedWith(
+        compareBy<String>(String::length).thenBy { it }
+    )
+    return buildList {
+        roots.forEach { candidate ->
+            val covered = any { root ->
+                root == "/" || candidate == root || candidate.startsWith("$root/")
+            }
+            if (!covered) add(candidate)
+        }
+    }
 }
 
 internal fun basicAuthHeaders(username: String, password: String): Map<String, String> {
