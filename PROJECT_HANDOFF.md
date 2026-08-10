@@ -3,11 +3,11 @@
 > 快照日期：2026-08-10
 > 项目目录：`/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android`
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> 当前分支：`codex/aliyun-folder-fix-quark-prep`（v1.11.0 发布分支；`outputs/` 继续保持未跟踪）
+> 当前分支：`main`（`outputs/` 继续保持未跟踪，不提交或清理）
 > 当前版本：`1.11.0-hd`（versionCode 18）
-> 发布目标：`v1.11.0`，APK：`SweetVideo-HD-v1.11.0.apk`
-> 发布源码：PR [#7](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/7)，发布实现提交 `55c6b77`
-> 当前状态：用户已明确要求发布 v1.11.0。源码、101项单测、Debug/Release/Lint、APK v2 签名和版本信息均已验证；夸克转码线路尚未完成第二轮真实账号真机验收，因此发布时必须继续标记为实验功能并披露第三方令牌、账号风控、接口失效和限速风险。
+> 正式发布：[v1.11.0](https://github.com/sunchengyan1991/SweetVideo-Android-HD/releases/tag/v1.11.0)，APK：`SweetVideo-HD-v1.11.0.apk`
+> 发布源码：PR [#7](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/7)，实现提交 `55c6b77`，合并提交 `711b85e`
+> 当前状态：v1.11.0 已按用户明确指令发布。源码、101项单测、Debug/Release/Lint、APK v2 签名、版本信息及 GitHub 服务端附件哈希均已验证；夸克转码线路尚未完成第二轮真实账号真机验收，因此继续标记为实验功能并披露第三方令牌、账号风控、接口失效和限速风险。
 
 ## 1. 项目目标
 
@@ -85,7 +85,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 ```
 
 - v1.11.0 验证结果：BUILD SUCCESSFUL，102 个 Gradle 任务完成；101/101 单元测试通过；Debug、未签名 Release 和 Lint 通过。日志仅有既有百度 WebView 弃用警告及 Platform-Tools 未安装/许可提示。
-- GitHub Release 尚待本分支合并后创建；创建完成后必须核对非草稿、非预发布、附件大小和服务端 SHA-256。
+- GitHub Release 已核验为非草稿、非预发布，标签和 `main` 均指向 `711b85e`；附件为 80,790,451 bytes，服务端 SHA-256 与本地一致。
 
 ### 2026-08-08 本地候选验证
 
