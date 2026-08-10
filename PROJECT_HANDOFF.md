@@ -6,7 +6,7 @@
 > 当前分支：`codex/aliyun-folder-fix-quark-prep`（v1.11.0 发布分支；`outputs/` 继续保持未跟踪）
 > 当前版本：`1.11.0-hd`（versionCode 18）
 > 发布目标：`v1.11.0`，APK：`SweetVideo-HD-v1.11.0.apk`
-> 发布源码：待本分支 PR 合并后补录
+> 发布源码：PR [#7](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/7)，发布实现提交 `55c6b77`
 > 当前状态：用户已明确要求发布 v1.11.0。源码、101项单测、Debug/Release/Lint、APK v2 签名和版本信息均已验证；夸克转码线路尚未完成第二轮真实账号真机验收，因此发布时必须继续标记为实验功能并披露第三方令牌、账号风控、接口失效和限速风险。
 
 ## 1. 项目目标
