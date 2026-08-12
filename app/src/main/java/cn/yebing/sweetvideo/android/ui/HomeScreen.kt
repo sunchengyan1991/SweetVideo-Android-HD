@@ -22,6 +22,8 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -32,11 +34,16 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -87,11 +94,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -124,6 +134,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -149,6 +160,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -167,6 +179,7 @@ import cn.yebing.sweetvideo.android.SweetVideoUiState
 import cn.yebing.sweetvideo.android.buildFolderSidebarData
 import cn.yebing.sweetvideo.android.calculateFolderVideoCounts
 import cn.yebing.sweetvideo.android.expandedFolderPathIds
+import cn.yebing.sweetvideo.android.shouldShowLibraryLoadingSkeleton
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
 import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
@@ -199,6 +212,8 @@ fun HomeScreen(
     onDisplayModeChange: (DisplayMode) -> Unit,
     onSort: (SortMode) -> Unit,
     onFolderSort: (FolderSortMode) -> Unit,
+    onFolderSortDirection: () -> Unit,
+    onFolderSortLock: (Boolean) -> Unit,
     onReorderFolder: (String, Int) -> Unit,
     onPlay: (VideoItem) -> Unit,
     onRemove: (String) -> Unit,
@@ -213,6 +228,7 @@ fun HomeScreen(
     onCreateFolder: (String, String?) -> Unit,
     onRenameFolder: (String, String) -> Unit,
     onMoveFolder: (String, String?) -> Unit,
+    onLockedFolderMove: () -> Unit,
     onDeleteFolder: (String) -> Unit,
     onRenameVideo: (String, String) -> Unit,
     onMoveVideos: (Collection<String>, String) -> Unit,
@@ -355,7 +371,10 @@ fun HomeScreen(
                     onPickFolder = onPickFolder,
                     onNewFolder = { createFolderOpen = true },
                     onFolderLongPress = { folderForActions = it },
-                    onFolderSort = onFolderSort
+                    onFolderSort = onFolderSort,
+                    onFolderSortDirection = onFolderSortDirection,
+                    onFolderSortLock = onFolderSortLock,
+                    onReorderFolder = onReorderFolder
                 )
             }
             MainPane(
@@ -446,7 +465,10 @@ fun HomeScreen(
                         closeDrawer()
                         folderForActions = it
                     },
-                    onFolderSort = onFolderSort
+                    onFolderSort = onFolderSort,
+                    onFolderSortDirection = onFolderSortDirection,
+                    onFolderSortLock = onFolderSortLock,
+                    onReorderFolder = onReorderFolder
                 )
             }
         }
@@ -531,7 +553,11 @@ fun HomeScreen(
                 },
                 onMove = {
                     folderForActions = null
-                    moveFolderTarget = folder
+                    if (state.folderSortLocked) {
+                        onLockedFolderMove()
+                    } else {
+                        moveFolderTarget = folder
+                    }
                 },
                 onDelete = {
                     folderForActions = null
@@ -1016,7 +1042,7 @@ private fun VideoActionPreview(
                 fontSize = 14.sp
             )
             Spacer(Modifier.width(10.dp))
-            VideoProgressRing(video.progress)
+            if (video.progress > 0f) VideoPlaybackProgress(video.progress)
         }
     }
 }
@@ -1336,9 +1362,18 @@ private fun SweetSideBar(
     onPickFolder: () -> Unit,
     onNewFolder: () -> Unit,
     onFolderLongPress: (LibraryFolder) -> Unit,
-    onFolderSort: (FolderSortMode) -> Unit
+    onFolderSort: (FolderSortMode) -> Unit,
+    onFolderSortDirection: () -> Unit,
+    onFolderSortLock: (Boolean) -> Unit,
+    onReorderFolder: (String, Int) -> Unit
 ) {
     var folderSortMenu by remember { mutableStateOf(false) }
+    var folderReorderMode by remember { mutableStateOf(false) }
+    LaunchedEffect(state.folderSortLocked, state.folderSortMode) {
+        if (state.folderSortLocked || state.folderSortMode != FolderSortMode.ADDED) {
+            folderReorderMode = false
+        }
+    }
     var expandedFolderIds by remember { mutableStateOf(emptySet<String>()) }
     var previousSelectedFolderId by remember { mutableStateOf(state.selectedFolderId) }
     LaunchedEffect(state.selectedFolderId) {
@@ -1481,7 +1516,11 @@ private fun SweetSideBar(
                     )
                     Box {
                         IconButton(onClick = { folderSortMenu = true }) {
-                            Icon(Icons.AutoMirrored.Rounded.Sort, "文件夹排序")
+                            Icon(
+                                if (state.folderSortLocked) Icons.Rounded.Lock
+                                else Icons.AutoMirrored.Rounded.Sort,
+                                if (state.folderSortLocked) "文件夹排序已锁定" else "文件夹排序"
+                            )
                         }
                         DropdownMenu(
                             expanded = folderSortMenu,
@@ -1505,12 +1544,65 @@ private fun SweetSideBar(
                                             Icon(Icons.Rounded.CheckCircle, null)
                                         }
                                     },
+                                    enabled = !state.folderSortLocked,
                                     onClick = {
-                                        folderSortMenu = false
                                         onFolderSort(mode)
+                                        if (mode != FolderSortMode.ADDED) {
+                                            folderReorderMode = false
+                                        }
                                     }
                                 )
                             }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (state.folderAscending) "当前：升序" else "当前：降序")
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (state.folderAscending) Icons.Rounded.ArrowUpward
+                                        else Icons.Rounded.ArrowDownward,
+                                        null
+                                    )
+                                },
+                                enabled = !state.folderSortLocked,
+                                onClick = onFolderSortDirection
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (folderReorderMode) "退出拖动排序" else "拖动调整顺序")
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.DragHandle, null) },
+                                enabled = !state.folderSortLocked,
+                                onClick = {
+                                    if (state.folderSortMode != FolderSortMode.ADDED) {
+                                        onFolderSort(FolderSortMode.ADDED)
+                                        folderReorderMode = true
+                                    } else {
+                                        folderReorderMode = !folderReorderMode
+                                    }
+                                    folderSortMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (state.folderSortLocked) "解除排序锁定"
+                                        else "锁定当前排序"
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (state.folderSortLocked) Icons.Rounded.LockOpen
+                                        else Icons.Rounded.Lock,
+                                        null
+                                    )
+                                },
+                                onClick = {
+                                    folderSortMenu = false
+                                    onFolderSortLock(!state.folderSortLocked)
+                                }
+                            )
                         }
                     }
                 }
@@ -1542,7 +1634,11 @@ private fun SweetSideBar(
                             )
                             onSelectFolder(entry.folder.id)
                         },
-                        onLongClick = { onFolderLongPress(entry.folder) }
+                        onLongClick = { onFolderLongPress(entry.folder) },
+                        dragEnabled = folderReorderMode &&
+                            !state.folderSortLocked &&
+                            state.folderSortMode == FolderSortMode.ADDED,
+                        onDragReorder = { step -> onReorderFolder(entry.folder.id, step) }
                     )
                 }
                 if (state.folders.isEmpty()) {
@@ -1616,9 +1712,13 @@ private fun SidebarItem(
     hierarchyDepth: Int = 0,
     selected: Boolean = false,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null
+    onLongClick: (() -> Unit)? = null,
+    dragEnabled: Boolean = false,
+    onDragReorder: ((Int) -> Unit)? = null
 ) {
     val depth = hierarchyDepth.coerceIn(0, 6)
+    val dragStepPx = with(LocalDensity.current) { 44.dp.toPx() }
+    var accumulatedDrag by remember(label) { mutableFloatStateOf(0f) }
     val itemShape = RoundedCornerShape(12.dp)
     val foregroundColor = if (selected) {
         MaterialTheme.colorScheme.onPrimaryContainer
@@ -1681,6 +1781,31 @@ private fun SidebarItem(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     }
+                )
+            }
+            if (dragEnabled && onDragReorder != null) {
+                Icon(
+                    Icons.Rounded.DragHandle,
+                    contentDescription = "拖动调整文件夹顺序",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .size(28.dp)
+                        .pointerInput(label, dragStepPx) {
+                            detectVerticalDragGestures(
+                                onDragStart = { accumulatedDrag = 0f },
+                                onDragCancel = { accumulatedDrag = 0f },
+                                onDragEnd = { accumulatedDrag = 0f }
+                            ) { change, dragAmount ->
+                                change.consume()
+                                accumulatedDrag += dragAmount
+                                val steps = (accumulatedDrag / dragStepPx).toInt()
+                                if (steps != 0) {
+                                    onDragReorder(steps)
+                                    accumulatedDrag -= steps * dragStepPx
+                                }
+                            }
+                        }
                 )
             }
         }
@@ -1906,6 +2031,43 @@ private fun MainPane(
                                 )
                             }
                         }
+                        val backgroundOperationMessage = state.openingMessage
+                            ?: state.importingMessage
+                        AnimatedVisibility(
+                            visible = backgroundOperationMessage != null,
+                            enter = fadeIn(tween(180)) +
+                                slideInVertically(tween(220)) { it / 2 },
+                            exit = fadeOut(tween(130)) +
+                                slideOutVertically(tween(170)) { it / 2 },
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                                .padding(bottom = 24.dp)
+                                .zIndex(4f)
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.inverseSurface,
+                                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                                shape = RoundedCornerShape(18.dp),
+                                shadowElevation = 8.dp
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 13.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = MaterialTheme.colorScheme.inverseOnSurface,
+                                        trackColor = MaterialTheme.colorScheme.inverseOnSurface
+                                            .copy(alpha = 0.2f),
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                    Text(
+                                        backgroundOperationMessage.orEmpty(),
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                         if (portraitMode) {
                             Box(
                                 modifier = Modifier
@@ -1977,7 +2139,15 @@ private fun FolderTabs(
     ) {
         state.folderTabs
     }
+    val listState = rememberLazyListState()
+    val selectedIndex = remember(tabs, state.selectedRootFolderId) {
+        tabs.indexOfFirst { it.id == state.selectedRootFolderId }
+    }
+    LaunchedEffect(selectedIndex) {
+        if (selectedIndex >= 0) listState.animateScrollToItem(selectedIndex)
+    }
     LazyRow(
+        state = listState,
         contentPadding = PaddingValues(horizontal = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)
@@ -2149,6 +2319,23 @@ private fun SweetToolbar(
                             }
                             inner()
                         }
+                        AnimatedVisibility(
+                            visible = state.search.isNotEmpty(),
+                            enter = fadeIn(tween(140)) + scaleIn(tween(160), initialScale = 0.8f),
+                            exit = fadeOut(tween(100)) + scaleOut(tween(120), targetScale = 0.8f)
+                        ) {
+                            IconButton(
+                                onClick = { onSearchChange("") },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "清空搜索",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
                     }
                 }
             )
@@ -2175,12 +2362,18 @@ private fun SweetToolbar(
                                         SortMode.NAME -> "按名称"
                                         SortMode.DURATION -> "按视频时长"
                                         SortMode.RECENT -> "按最近播放"
-                                    }
+                                    } + if (state.sortMode == mode) {
+                                        if (state.ascending) " · 升序" else " · 降序"
+                                    } else ""
                                 )
                             },
                             leadingIcon = {
                                 if (state.sortMode == mode) {
-                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null)
+                                    Icon(
+                                        if (state.ascending) Icons.Rounded.ArrowUpward
+                                        else Icons.Rounded.ArrowDownward,
+                                        contentDescription = if (state.ascending) "升序" else "降序"
+                                    )
                                 }
                             },
                             onClick = {
@@ -2325,9 +2518,8 @@ private fun LibraryContent(
             }
         }
         when {
-            state.isLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
+            shouldShowLibraryLoadingSkeleton(state) ->
+                LibraryLoadingSkeleton(contentTopPadding)
             displayedVideos.isEmpty() && !showFolderContext -> EmptyLibrary(
                 isSearch = state.search.isNotBlank(),
                 selectedFolderName = state.selectedFolderName,
@@ -2446,6 +2638,56 @@ private fun LibraryContent(
                         selected = video.uri in state.selectedVideoUris,
                         onToggleSelection = onToggleVideoSelection
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryLoadingSkeleton(contentTopPadding: Dp) {
+    val shimmer = rememberInfiniteTransition(label = "列表骨架屏")
+    val alpha by shimmer.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.78f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "列表骨架透明度"
+    )
+    Column(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize()
+            .padding(start = 18.dp, top = contentTopPadding + 18.dp, end = 18.dp)
+    ) {
+        repeat(6) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    Modifier.size(width = 132.dp, height = 82.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha))
+                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    listOf(0.72f to 15.dp, 0.34f to 11.dp, 0.46f to 11.dp)
+                        .forEachIndexed { index, (width, height) ->
+                            Box(
+                                Modifier.fillMaxWidth(width).height(height)
+                                    .clip(CircleShape)
+                                    .background(
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(
+                                            alpha = alpha * (1f - index * 0.1f)
+                                        )
+                                    )
+                            )
+                        }
                 }
             }
         }
@@ -2598,10 +2840,10 @@ private fun SubfolderCard(
     val rearBrush = Brush.linearGradient(
         colors = if (lightSurface) {
             listOf(
-                Color.White.copy(alpha = 0.66f).compositeOver(background),
-                Color(0xFFEAF3FF).copy(alpha = 0.38f).compositeOver(background),
-                surfaceVariant.copy(alpha = 0.32f).compositeOver(background),
-                Color.White.copy(alpha = 0.52f).compositeOver(background)
+                Color.White.copy(alpha = 0.92f).compositeOver(background),
+                Color(0xFFDCEBFF).copy(alpha = 0.72f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.58f).compositeOver(background),
+                Color.White.copy(alpha = 0.82f).compositeOver(background)
             )
         } else {
             listOf(
@@ -2614,11 +2856,11 @@ private fun SubfolderCard(
     val pocketBrush = Brush.linearGradient(
         colors = if (lightSurface) {
             listOf(
-                Color.White.copy(alpha = 0.72f).compositeOver(background),
-                Color.White.copy(alpha = 0.48f).compositeOver(background),
-                Color(0xFFE8F1FC).copy(alpha = 0.34f).compositeOver(background),
-                surfaceVariant.copy(alpha = 0.30f).compositeOver(background),
-                Color.White.copy(alpha = 0.54f).compositeOver(background)
+                Color.White.copy(alpha = 0.96f).compositeOver(background),
+                Color(0xFFF4F8FF).copy(alpha = 0.88f).compositeOver(background),
+                Color(0xFFDDEBFC).copy(alpha = 0.68f).compositeOver(background),
+                surfaceVariant.copy(alpha = 0.54f).compositeOver(background),
+                Color.White.copy(alpha = 0.86f).compositeOver(background)
             )
         } else {
             listOf(
@@ -2632,11 +2874,11 @@ private fun SubfolderCard(
     val glassEdgeBrush = Brush.linearGradient(
         colors = if (lightSurface) {
             listOf(
-                Color.White.copy(alpha = 0.98f).compositeOver(background),
-                Color.White.copy(alpha = 0.56f).compositeOver(background),
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.18f)
+                Color.White.compositeOver(background),
+                Color.White.copy(alpha = 0.78f).compositeOver(background),
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.34f)
                     .compositeOver(background),
-                Color.White.copy(alpha = 0.86f).compositeOver(background)
+                Color.White.copy(alpha = 0.94f).compositeOver(background)
             )
         } else {
             listOf(
@@ -2664,6 +2906,7 @@ private fun SubfolderCard(
     BoxWithConstraints(
         modifier = modifier
             .aspectRatio(1.48f)
+            .shadow(4.dp, RoundedCornerShape(18.dp), clip = false)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
@@ -2997,8 +3240,10 @@ private fun DenseVideoItem(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp
                     )
-                    Spacer(Modifier.width(9.dp))
-                    VideoProgressRing(video.progress)
+                    if (video.progress > 0f) {
+                        Spacer(Modifier.width(10.dp))
+                        VideoPlaybackProgress(video.progress)
+                    }
                 }
                 if (video.sourceType != VideoSourceType.LOCAL &&
                     cacheStatus != null
@@ -3008,8 +3253,10 @@ private fun DenseVideoItem(
                             OfflineCacheState.CACHED ->
                                 "已离线缓存 · ${formatFileSize(cacheStatus.downloadedBytes)}"
                             OfflineCacheState.DOWNLOADING ->
-                                "缓存中 ${cacheProgressText(cacheStatus)}"
-                            OfflineCacheState.QUEUED -> "等待缓存"
+                                "${cacheStatus.sourceLabel.orEmpty()}缓存中 " +
+                                    cacheProgressText(cacheStatus)
+                            OfflineCacheState.QUEUED ->
+                                "${cacheStatus.sourceLabel.orEmpty()}等待缓存"
                             OfflineCacheState.FAILED -> "缓存失败"
                         },
                         color = if (cacheStatus.state == OfflineCacheState.FAILED) {
@@ -3019,7 +3266,7 @@ private fun DenseVideoItem(
                         },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
+                        maxLines = 2,
                         modifier = Modifier.padding(top = 3.dp)
                     )
                 }
@@ -3055,14 +3302,28 @@ private fun ResolutionTag(
 }
 
 @Composable
-private fun VideoProgressRing(progress: Float) {
-    CircularProgressIndicator(
-        progress = { progress.coerceIn(0f, 1f) },
-        modifier = Modifier.size(27.dp),
-        color = MaterialTheme.colorScheme.primary,
-        trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.68f),
-        strokeWidth = 5.dp
-    )
+private fun VideoPlaybackProgress(progress: Float) {
+    val safeProgress = progress.coerceIn(0f, 1f)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Box(
+            Modifier.width(44.dp).height(4.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            Box(
+                Modifier.fillMaxHeight().fillMaxWidth(safeProgress)
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
+        Text(
+            if (safeProgress in 0f..0.009999f) "<1%" else "${(safeProgress * 100).toInt()}%",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 10.sp
+        )
+    }
 }
 
 private fun videoExtension(video: VideoItem): String {
@@ -3906,10 +4167,30 @@ internal fun cacheProgressText(status: OfflineCacheStatus): String {
     val downloaded = status.downloadedBytes.coerceAtLeast(0L)
     val total = status.totalBytes.coerceAtLeast(0L)
     if (downloaded <= 0L) return if (total > 0L) "0%" else "等待下载"
-    if (total <= 0L) return "已下载 ${formatFileSize(downloaded)}"
+    val speed = status.bytesPerSecond.takeIf { it > 0 }
+        ?.let { "${formatFileSize(it)}/s" }
+    val eta = status.etaSeconds?.let(::formatEta)
+    if (total <= 0L) {
+        return listOfNotNull("已下载 ${formatFileSize(downloaded)}", speed)
+            .joinToString(" · ")
+    }
     val percentage = downloaded.toDouble() * 100.0 / total.toDouble()
     val label = if (percentage < 1.0) "<1%" else "${percentage.toInt().coerceAtMost(100)}%"
-    return "$label · ${formatFileSize(downloaded)} / ${formatFileSize(total)}"
+    return listOfNotNull(
+        "$label · ${formatFileSize(downloaded)} / ${formatFileSize(total)}",
+        speed,
+        eta?.let { "剩余约 $it" }
+    ).joinToString(" · ")
+}
+
+private fun formatEta(seconds: Long): String = when {
+    seconds < 60 -> "${seconds.coerceAtLeast(1)} 秒"
+    seconds < 3_600 -> "${(seconds + 59) / 60} 分钟"
+    else -> {
+        val hours = seconds / 3_600
+        val minutes = (seconds % 3_600 + 59) / 60
+        if (minutes > 0) "$hours 小时 $minutes 分钟" else "$hours 小时"
+    }
 }
 
 private fun formatFileSize(bytes: Long): String = when {
@@ -4081,7 +4362,8 @@ private fun SettingsToggle(
 private fun AboutContent(showBack: Boolean, onBack: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxSize().padding(top = 24.dp, start = 24.dp, end = 24.dp)
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(top = 24.dp, start = 24.dp, end = 24.dp)
     ) {
         if (showBack) {
             IconButton(onClick = onBack, modifier = Modifier.align(Alignment.Start)) {
@@ -4130,6 +4412,35 @@ private fun AboutContent(showBack: Boolean, onBack: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 12.dp)
                 )
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+            modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 24.dp)
+        ) {
+            Column(Modifier.padding(18.dp)) {
+                Text("核心能力", fontWeight = FontWeight.Bold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 12.dp)
+                ) {
+                    listOf("本地媒体", "阿里云盘", "夸克扫码", "续播记忆", "离线缓存")
+                        .forEach { label ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                shape = CircleShape
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                }
             }
         }
     }

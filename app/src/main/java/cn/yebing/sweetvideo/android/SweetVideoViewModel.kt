@@ -19,6 +19,7 @@ import cn.yebing.sweetvideo.android.cloud.webdav.WebDavVideoMetadata
 import cn.yebing.sweetvideo.android.cloud.aliyun.EmbeddedOpenListManager
 import cn.yebing.sweetvideo.android.data.CloudDownloadIdentity
 import cn.yebing.sweetvideo.android.data.CloudDownloadLocation
+import cn.yebing.sweetvideo.android.data.ImportResult
 import cn.yebing.sweetvideo.android.data.OfflineCacheManager
 import cn.yebing.sweetvideo.android.data.OfflineCacheState
 import cn.yebing.sweetvideo.android.data.OfflineCacheStatus
@@ -45,12 +46,45 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.Collator
+import java.util.Locale
 import java.util.UUID
 
 enum class DisplayMode { GRID, LIST }
 enum class SortMode { ADDED, NAME, DURATION, RECENT }
 enum class FolderSortMode { ADDED, NAME, COUNT }
 enum class HomeSection { LIBRARY, RECENT, SETTINGS, CACHE_FILES, ABOUT }
+
+private fun sameFolderLevel(first: String?, second: String?): Boolean =
+    first?.takeUnless { it == HOME_FOLDER_ID } ==
+        second?.takeUnless { it == HOME_FOLDER_ID }
+
+private val folderNameCollator = Collator.getInstance(Locale.CHINA).apply {
+    strength = Collator.PRIMARY
+}
+
+internal fun compareFolderNames(first: String, second: String): Int {
+    val token = Regex("\\d+|\\D+")
+    val left = token.findAll(first.trim()).map(MatchResult::value).toList()
+    val right = token.findAll(second.trim()).map(MatchResult::value).toList()
+    for (index in 0 until minOf(left.size, right.size)) {
+        val a = left[index]
+        val b = right[index]
+        val comparison = if (a.all(Char::isDigit) && b.all(Char::isDigit)) {
+            val normalizedA = a.trimStart('0').ifEmpty { "0" }
+            val normalizedB = b.trimStart('0').ifEmpty { "0" }
+            normalizedA.length.compareTo(normalizedB.length)
+                .takeIf { it != 0 }
+                ?: normalizedA.compareTo(normalizedB)
+                    .takeIf { it != 0 }
+                ?: a.length.compareTo(b.length)
+        } else {
+            synchronized(folderNameCollator) { folderNameCollator.compare(a, b) }
+        }
+        if (comparison != 0) return comparison
+    }
+    return left.size.compareTo(right.size)
+}
 
 data class FolderTreeEntry(
     val folder: LibraryFolder,
@@ -61,6 +95,8 @@ data class SweetVideoUiState(
     val videos: List<VideoItem> = emptyList(),
     val folders: List<LibraryFolder> = emptyList(),
     val isLoading: Boolean = true,
+    val isImporting: Boolean = false,
+    val importingMessage: String? = null,
     val search: String = "",
     val selectedFolderId: String = HOME_FOLDER_ID,
     val section: HomeSection = HomeSection.LIBRARY,
@@ -69,11 +105,14 @@ data class SweetVideoUiState(
     val ascending: Boolean = true,
     val folderSortMode: FolderSortMode = FolderSortMode.ADDED,
     val folderAscending: Boolean = true,
+    val folderSortLocked: Boolean = false,
     val darkTheme: Boolean? = null,
     val keepScreenOn: Boolean = true,
     val gestureControl: Boolean = true,
     val showHomeFolder: Boolean = true,
     val currentVideo: VideoItem? = null,
+    val openingVideoUri: String? = null,
+    val openingMessage: String? = null,
     val multiSelectMode: Boolean = false,
     val selectedVideoUris: Set<String> = emptySet(),
     val offlineCacheStatuses: Map<String, OfflineCacheStatus> = emptyMap(),
@@ -196,7 +235,9 @@ data class SweetVideoUiState(
             FolderSortMode.ADDED -> values.sortedWith(
                 compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
             )
-            FolderSortMode.NAME -> values.sortedBy { it.name.lowercase() }
+            FolderSortMode.NAME -> values.sortedWith { first, second ->
+                compareFolderNames(first.name, second.name)
+            }
             FolderSortMode.COUNT -> values.sortedBy { videoCount(it.id) }
         }
         return if (folderAscending) sorted else sorted.reversed()
@@ -237,7 +278,9 @@ internal fun buildFolderSidebarData(
             FolderSortMode.ADDED -> values.sortedWith(
                 compareBy<LibraryFolder> { it.sortOrder }.thenBy { it.createdAt }
             )
-            FolderSortMode.NAME -> values.sortedBy { it.name.lowercase() }
+            FolderSortMode.NAME -> values.sortedWith { first, second ->
+                compareFolderNames(first.name, second.name)
+            }
             FolderSortMode.COUNT -> values.sortedBy { videoCounts[it.id] ?: 0 }
         }
         return if (ascending) ordered else ordered.asReversed()
@@ -341,6 +384,12 @@ internal fun shouldRefreshWebDavVideoMetadata(video: VideoItem): Boolean =
                 video.thumbnailSourceUri.isNullOrBlank()
             )
 
+internal fun canMoveFolders(state: SweetVideoUiState): Boolean =
+    !state.folderSortLocked
+
+internal fun shouldShowLibraryLoadingSkeleton(state: SweetVideoUiState): Boolean =
+    state.isLoading && state.videos.isEmpty() && state.folders.isEmpty()
+
 internal fun selectBaiduMetadataProbeIds(
     fileIds: List<Long>,
     attemptCounts: Map<Long, Int>,
@@ -365,6 +414,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private val settings =
         application.getSharedPreferences("sweet_video_settings", Context.MODE_PRIVATE)
     private val folderReorderMutex = Mutex()
+    private val importMutex = Mutex()
     private val baiduMetadataMutex = Mutex()
     private val baiduMetadataProbeSemaphore = Semaphore(3)
     private val baiduMetadataProbeAttempts = mutableMapOf<Long, Int>()
@@ -372,6 +422,7 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private val webDavMetadataProbeSemaphore = Semaphore(3)
     private val webDavMetadataProbeAttempts = mutableMapOf<String, Int>()
     private var webDavMetadataJob: Job? = null
+    private var playRequestJob: Job? = null
     private val _uiState = MutableStateFlow(
         SweetVideoUiState(
             selectedFolderId = settings.getString(
@@ -397,7 +448,8 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                         ?: FolderSortMode.ADDED.name
                 )
             }.getOrDefault(FolderSortMode.ADDED),
-            folderAscending = settings.getBoolean("folder_sort_ascending", true)
+            folderAscending = settings.getBoolean("folder_sort_ascending", true),
+            folderSortLocked = settings.getBoolean(KEY_FOLDER_SORT_LOCKED, false)
         )
     )
     val uiState: StateFlow<SweetVideoUiState> = _uiState.asStateFlow()
@@ -495,25 +547,57 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         if (uris.isEmpty()) return
         viewModelScope.launch {
             val target = _uiState.value.selectedFolderId
-            _uiState.update { it.copy(isLoading = true) }
-            val result = repository.addVideos(uris, target)
-            val message = when {
-                result.importedCount > 0 && result.reassignedCount > 0 ->
-                    "已导入 ${result.importedCount} 个视频，移动 ${result.reassignedCount} 个到当前文件夹"
-                result.importedCount > 0 -> "已导入 ${result.importedCount} 个视频"
-                result.reassignedCount > 0 ->
-                    "已将 ${result.reassignedCount} 个视频移动到当前文件夹"
-                else -> "所选视频已在播放列表中"
-            }
+            performImport(
+                importingMessage = "正在后台导入视频，现有播放列表可继续使用",
+                operation = { repository.addVideos(uris, target) },
+                successMessage = { result ->
+                    when {
+                        result.importedCount > 0 && result.reassignedCount > 0 ->
+                            "已导入 ${result.importedCount} 个视频，移动 ${result.reassignedCount} 个到当前文件夹"
+                        result.importedCount > 0 -> "已导入 ${result.importedCount} 个视频"
+                        result.reassignedCount > 0 ->
+                            "已将 ${result.reassignedCount} 个视频移动到当前文件夹"
+                        else -> "所选视频已在播放列表中"
+                    }
+                }
+            )
+        }
+    }
+
+    private suspend fun performImport(
+        importingMessage: String,
+        operation: suspend () -> ImportResult,
+        successMessage: (ImportResult) -> String,
+        prepareVideos: List<VideoItem>.() -> List<VideoItem> = { this },
+        afterSuccess: () -> Unit = {}
+    ) {
+        importMutex.withLock {
             _uiState.update {
-                it.copy(
-                    videos = result.library.videos,
-                    folders = result.library.folders,
-                    isLoading = false,
-                    section = HomeSection.LIBRARY,
-                    notice = message
-                )
+                it.copy(isImporting = true, importingMessage = importingMessage)
             }
+            runCatching { operation() }
+                .onSuccess { result ->
+                    _uiState.update {
+                        it.copy(
+                            videos = result.library.videos.prepareVideos(),
+                            folders = result.library.folders,
+                            isImporting = false,
+                            importingMessage = null,
+                            section = HomeSection.LIBRARY,
+                            notice = successMessage(result)
+                        )
+                    }
+                    afterSuccess()
+                }
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(
+                            isImporting = false,
+                            importingMessage = null,
+                            notice = "导入失败：${error.message ?: "请稍后重试"}"
+                        )
+                    }
+                }
         }
     }
 
@@ -521,27 +605,22 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         if (files.isEmpty()) return
         viewModelScope.launch {
             val target = _uiState.value.selectedFolderId
-            _uiState.update { it.copy(isLoading = true) }
-            val result = repository.addBaiduVideos(files, target)
-            val message = when {
-                result.importedCount > 0 && result.reassignedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个音视频，移动 ${result.reassignedCount} 个到当前文件夹"
-                result.importedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个音视频"
-                result.reassignedCount > 0 ->
-                    "已将 ${result.reassignedCount} 个网盘音视频移动到当前文件夹"
-                else -> "所选网盘音视频已在播放列表中"
-            }
-            _uiState.update {
-                it.copy(
-                    videos = result.library.videos,
-                    folders = result.library.folders,
-                    isLoading = false,
-                    section = HomeSection.LIBRARY,
-                    notice = message
-                )
-            }
-            refreshMissingBaiduVideoMetadata()
+            performImport(
+                importingMessage = "正在后台导入百度网盘媒体，现有播放列表可继续使用",
+                operation = { repository.addBaiduVideos(files, target) },
+                successMessage = { result ->
+                    when {
+                        result.importedCount > 0 && result.reassignedCount > 0 ->
+                            "已从百度网盘添加 ${result.importedCount} 个音视频，移动 ${result.reassignedCount} 个到当前文件夹"
+                        result.importedCount > 0 ->
+                            "已从百度网盘添加 ${result.importedCount} 个音视频"
+                        result.reassignedCount > 0 ->
+                            "已将 ${result.reassignedCount} 个网盘音视频移动到当前文件夹"
+                        else -> "所选网盘音视频已在播放列表中"
+                    }
+                },
+                afterSuccess = ::refreshMissingBaiduVideoMetadata
+            )
         }
     }
 
@@ -549,28 +628,23 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         if (request.files.isEmpty()) return
         viewModelScope.launch {
             val target = _uiState.value.selectedFolderId
-            _uiState.update { it.copy(isLoading = true) }
-            val result = repository.addBaiduImport(request, target)
             val directoryCount = request.directoryRoots.distinct().size
-            val message = when {
-                result.importedCount > 0 && directoryCount > 0 ->
-                    "已递归导入 ${result.importedCount} 个网盘音视频，并保留目录结构"
-                result.importedCount > 0 ->
-                    "已从百度网盘添加 ${result.importedCount} 个音视频"
-                result.reassignedCount > 0 ->
-                    "已更新 ${result.reassignedCount} 个网盘音视频所在文件夹"
-                else -> "所选网盘音视频已在播放列表中"
-            }
-            _uiState.update {
-                it.copy(
-                    videos = result.library.videos,
-                    folders = result.library.folders,
-                    isLoading = false,
-                    section = HomeSection.LIBRARY,
-                    notice = message
-                )
-            }
-            refreshMissingBaiduVideoMetadata()
+            performImport(
+                importingMessage = "正在后台导入 $directoryCount 个网盘文件夹，现有播放列表可继续使用",
+                operation = { repository.addBaiduImport(request, target) },
+                successMessage = { result ->
+                    when {
+                        result.importedCount > 0 && directoryCount > 0 ->
+                            "已递归导入 ${result.importedCount} 个网盘音视频，并保留目录结构"
+                        result.importedCount > 0 ->
+                            "已从百度网盘添加 ${result.importedCount} 个音视频"
+                        result.reassignedCount > 0 ->
+                            "已更新 ${result.reassignedCount} 个网盘音视频所在文件夹"
+                        else -> "所选网盘音视频已在播放列表中"
+                    }
+                },
+                afterSuccess = ::refreshMissingBaiduVideoMetadata
+            )
         }
     }
 
@@ -578,29 +652,25 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         if (request.files.isEmpty()) return
         viewModelScope.launch {
             val target = _uiState.value.selectedFolderId
-            _uiState.update { it.copy(isLoading = true) }
-            val result = repository.addWebDavImport(request, target)
             val source = request.sourceType.cloudLabel
             val directoryCount = request.directoryRoots.distinct().size
-            val message = when {
-                result.importedCount > 0 && directoryCount > 0 ->
-                    "已递归导入 ${result.importedCount} 个${source}音视频，并保留目录结构"
-                result.importedCount > 0 ->
-                    "已从${source}添加 ${result.importedCount} 个音视频"
-                result.reassignedCount > 0 ->
-                    "已更新 ${result.reassignedCount} 个${source}音视频所在文件夹"
-                else -> "所选${source}音视频已在播放列表中"
-            }
-            _uiState.update {
-                it.copy(
-                    videos = result.library.videos.withCloudRuntimeData(),
-                    folders = result.library.folders,
-                    isLoading = false,
-                    section = HomeSection.LIBRARY,
-                    notice = message
-                )
-            }
-            refreshMissingWebDavVideoMetadata()
+            performImport(
+                importingMessage = "正在后台导入 $directoryCount 个${source}文件夹，现有播放列表可继续使用",
+                operation = { repository.addWebDavImport(request, target) },
+                successMessage = { result ->
+                    when {
+                        result.importedCount > 0 && directoryCount > 0 ->
+                            "已递归导入 ${result.importedCount} 个${source}音视频，并保留目录结构"
+                        result.importedCount > 0 ->
+                            "已从${source}添加 ${result.importedCount} 个音视频"
+                        result.reassignedCount > 0 ->
+                            "已更新 ${result.reassignedCount} 个${source}音视频所在文件夹"
+                        else -> "所选${source}音视频已在播放列表中"
+                    }
+                },
+                prepareVideos = { withCloudRuntimeData() },
+                afterSuccess = ::refreshMissingWebDavVideoMetadata
+            )
         }
     }
 
@@ -743,6 +813,26 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                                             cn.yebing.sweetvideo.android.cloud.aliyun
                                                 .EmbeddedMediaLocation(account, location)
                                         } ?: return@withTimeoutOrNull null
+                                        // Publish the fresh direct link and provider thumbnail as
+                                        // soon as they arrive. Container probing can take several
+                                        // more seconds and should not keep the card black meanwhile.
+                                        _uiState.update { state ->
+                                            state.copy(
+                                                videos = state.videos.map { current ->
+                                                    if (current.uri != video.uri) current else {
+                                                        current.copy(
+                                                            playbackUri = resolved.location.url,
+                                                            requestHeaders =
+                                                                resolved.location.requestHeaders,
+                                                            thumbnailSourceUri =
+                                                                resolved.location.url,
+                                                            thumbnailUrl = resolved.thumbnailUrl
+                                                                ?: current.thumbnailUrl
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        }
                                         runCatching {
                                             webDavClient.probeVideoMetadata(
                                                 resolved.account,
@@ -797,28 +887,23 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     fun addFolder(uri: Uri) {
         viewModelScope.launch {
             val parentId = _uiState.value.selectedFolderId
-            _uiState.update { it.copy(isLoading = true) }
-            val result = repository.addFolder(uri, parentId)
-            val found = result.importedCount + result.reassignedCount
-            val message = buildString {
-                if (found > 0) {
-                    append("已导入整文件夹，共发现 $found 个视频")
-                } else {
-                    append("文件夹已添加，但没有发现支持的视频")
+            performImport(
+                importingMessage = "正在后台扫描文件夹，现有播放列表可继续使用",
+                operation = { repository.addFolder(uri, parentId) },
+                successMessage = { result ->
+                    val found = result.importedCount + result.reassignedCount
+                    buildString {
+                        if (found > 0) {
+                            append("已导入整文件夹，共发现 $found 个视频")
+                        } else {
+                            append("文件夹已添加，但没有发现支持的视频")
+                        }
+                        if (result.failedDirectoryCount > 0) {
+                            append("；${result.failedDirectoryCount} 个子目录无法读取")
+                        }
+                    }
                 }
-                if (result.failedDirectoryCount > 0) {
-                    append("；${result.failedDirectoryCount} 个子目录无法读取")
-                }
-            }
-            _uiState.update {
-                it.copy(
-                    videos = result.library.videos,
-                    folders = result.library.folders,
-                    isLoading = false,
-                    section = HomeSection.LIBRARY,
-                    notice = message
-                )
-            }
+            )
         }
     }
 
@@ -912,41 +997,146 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun renameFolder(folderId: String, name: String) {
-        viewModelScope.launch {
-            val (library, success) = repository.renameFolder(folderId, name)
+        val cleanName = name.trim()
+        val before = _uiState.value
+        val current = before.folders.firstOrNull { it.id == folderId }
+        if (
+            current == null || cleanName.isBlank() ||
+            before.folders.any {
+                it.id != folderId && it.parentId == current.parentId &&
+                    it.name.equals(cleanName, ignoreCase = true)
+            }
+        ) {
             _uiState.update {
-                it.copy(
-                    videos = library.videos,
-                    folders = library.folders,
-                    notice = if (success) "文件夹已重命名" else "重命名失败：同级目录可能存在同名文件夹"
-                )
+                it.copy(notice = "重命名失败：同级目录可能存在同名文件夹")
+            }
+            return
+        }
+        _uiState.update { state ->
+            state.copy(
+                folders = state.folders.map { folder ->
+                    if (folder.id == folderId) folder.copy(name = cleanName) else folder
+                },
+                videos = state.videos.map { video ->
+                    if (video.folderId == folderId) video.copy(folder = cleanName) else video
+                },
+                notice = "文件夹已重命名"
+            )
+        }
+        viewModelScope.launch {
+            folderReorderMutex.withLock {
+                runCatching { repository.renameFolder(folderId, cleanName) }
+                    .onSuccess { (folders, success) ->
+                        if (success) {
+                            _uiState.update { it.copy(folders = folders) }
+                        } else {
+                            rollbackFolderRename(folderId, current.name)
+                        }
+                    }
+                    .onFailure { rollbackFolderRename(folderId, current.name) }
             }
         }
     }
 
     fun moveFolder(folderId: String, parentId: String?) {
-        viewModelScope.launch {
-            val (library, success) = repository.moveFolder(folderId, parentId)
-            _uiState.update {
-                it.copy(
-                    videos = library.videos,
-                    folders = library.folders,
-                    notice = if (success) "文件夹已移动" else "无法移动到该位置"
-                )
+        val before = _uiState.value
+        if (!canMoveFolders(before)) {
+            showFolderSortLockedNotice()
+            return
+        }
+        val current = before.folders.firstOrNull { it.id == folderId } ?: return
+        val safeParentId = when {
+            parentId == null -> null
+            parentId == HOME_FOLDER_ID -> HOME_FOLDER_ID
+            before.folders.any { it.id == parentId } -> parentId
+            else -> null
+        }
+        if (
+            safeParentId == folderId ||
+            (safeParentId != null && before.isFolderDescendant(folderId, safeParentId)) ||
+            before.folders.any {
+                it.id != folderId && it.parentId == safeParentId &&
+                    it.name.equals(current.name, ignoreCase = true)
             }
+        ) {
+            _uiState.update { it.copy(notice = "无法移动到该位置") }
+            return
+        }
+        val nextSortOrder = before.folders
+            .filter { it.id != folderId && sameFolderLevel(it.parentId, safeParentId) }
+            .maxOfOrNull(LibraryFolder::sortOrder)
+            ?.plus(1)
+            ?: 0
+        _uiState.update { state ->
+            state.copy(
+                folders = state.folders.map { folder ->
+                    if (folder.id == folderId) {
+                        folder.copy(parentId = safeParentId, sortOrder = nextSortOrder)
+                    } else {
+                        folder
+                    }
+                },
+                notice = "文件夹已移动"
+            )
+        }
+        viewModelScope.launch {
+            folderReorderMutex.withLock {
+                runCatching { repository.moveFolder(folderId, safeParentId) }
+                    .onSuccess { (folders, success) ->
+                        _uiState.update {
+                            if (success) it.copy(folders = folders) else it.copy(
+                                folders = before.folders,
+                                notice = "无法移动到该位置"
+                            )
+                        }
+                    }
+                    .onFailure {
+                        _uiState.update {
+                            it.copy(
+                                folders = before.folders,
+                                notice = "文件夹移动保存失败，请重试"
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    private fun rollbackFolderRename(folderId: String, oldName: String) {
+        _uiState.update { state ->
+            state.copy(
+                folders = state.folders.map { folder ->
+                    if (folder.id == folderId) folder.copy(name = oldName) else folder
+                },
+                videos = state.videos.map { video ->
+                    if (video.folderId == folderId) video.copy(folder = oldName) else video
+                },
+                notice = "文件夹重命名保存失败，请重试"
+            )
         }
     }
 
     fun deleteFolder(folderId: String) {
         viewModelScope.launch {
             val library = repository.deleteFolder(folderId)
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val selectedFolderId = if (
+                    state.selectedFolderId == folderId ||
+                    library.folders.none { folder -> folder.id == state.selectedFolderId }
+                ) {
+                    validSelectedFolderId(
+                        requested = HOME_FOLDER_ID,
+                        folders = library.folders,
+                        showHomeFolder = state.showHomeFolder
+                    )
+                } else {
+                    state.selectedFolderId
+                }
+                settings.edit().putString(KEY_LAST_SELECTED_FOLDER, selectedFolderId).apply()
+                state.copy(
                     videos = library.videos,
                     folders = library.folders,
-                    selectedFolderId = if (it.selectedFolderId == folderId ||
-                        library.folders.none { folder -> folder.id == it.selectedFolderId }
-                    ) HOME_FOLDER_ID else it.selectedFolderId,
+                    selectedFolderId = selectedFolderId,
                     multiSelectMode = false,
                     selectedVideoUris = emptySet(),
                     notice = "文件夹已删除，设备中的源文件未删除"
@@ -1224,13 +1414,43 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setFolderSort(mode: FolderSortMode) {
-        _uiState.update {
-            val ascending = if (it.folderSortMode == mode) !it.folderAscending else true
+        _uiState.update { state ->
+            if (state.folderSortLocked) {
+                return@update state.copy(notice = "文件夹排序已锁定，请先解锁")
+            }
+            val ascending = if (state.folderSortMode == mode) state.folderAscending else true
             settings.edit()
                 .putString("folder_sort_mode", mode.name)
                 .putBoolean("folder_sort_ascending", ascending)
                 .apply()
-            it.copy(folderSortMode = mode, folderAscending = ascending)
+            state.copy(folderSortMode = mode, folderAscending = ascending)
+        }
+    }
+
+    fun toggleFolderSortDirection() {
+        _uiState.update { state ->
+            if (state.folderSortLocked) {
+                return@update state.copy(notice = "文件夹排序已锁定，请先解锁")
+            }
+            val ascending = !state.folderAscending
+            settings.edit().putBoolean("folder_sort_ascending", ascending).apply()
+            state.copy(folderAscending = ascending)
+        }
+    }
+
+    fun setFolderSortLocked(locked: Boolean) {
+        settings.edit().putBoolean(KEY_FOLDER_SORT_LOCKED, locked).apply()
+        _uiState.update {
+            it.copy(
+                folderSortLocked = locked,
+                notice = if (locked) "文件夹排序已锁定" else "文件夹排序已解锁"
+            )
+        }
+    }
+
+    fun showFolderSortLockedNotice() {
+        _uiState.update {
+            it.copy(notice = "文件夹排序已锁定，请解除排序锁定后再移动")
         }
     }
 
@@ -1239,6 +1459,10 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             folderReorderMutex.withLock {
                 val state = _uiState.value
+                if (!canMoveFolders(state)) {
+                    showFolderSortLockedNotice()
+                    return@withLock
+                }
                 val current = state.folders.firstOrNull { it.id == folderId }
                     ?: return@withLock
                 fun normalizedParent(value: String?): String? =
@@ -1345,14 +1569,23 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun play(video: VideoItem) {
+        playRequestJob?.cancel()
         if (video.sourceType == VideoSourceType.LOCAL) {
-            _uiState.update { it.copy(currentVideo = video) }
+            _uiState.update {
+                it.copy(
+                    currentVideo = video,
+                    openingVideoUri = null,
+                    openingMessage = null
+                )
+            }
             return
         }
         offlineCacheManager.cachedPlaybackUri(video.uri)?.let { localUri ->
             _uiState.update {
                 it.copy(
                     currentVideo = video.copy(playbackUri = localUri),
+                    openingVideoUri = null,
+                    openingMessage = null,
                     notice = null
                 )
             }
@@ -1360,15 +1593,22 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         }
         if (video.sourceType.isWebDav) {
             val source = video.sourceType.cloudLabel
-            viewModelScope.launch {
-                _uiState.update { it.copy(isLoading = true, notice = "正在连接${source}…") }
+            playRequestJob = viewModelScope.launch {
+                _uiState.update {
+                    it.copy(
+                        openingVideoUri = video.uri,
+                        openingMessage = "正在连接${source}并准备播放…",
+                        notice = null
+                    )
+                }
                 runCatching {
                     if (EmbeddedOpenListManager.isEmbeddedAccountId(video.remoteAccountId)) {
                         embeddedOpenListManager.resolveMediaLocation(
                             requireNotNull(video.remoteAccountId),
                             requireNotNull(video.remotePath) {
                                 "${source}文件路径已失效，请重新添加"
-                            }
+                            },
+                            forceRefresh = video.playbackRequestId > 0
                         )
                     } else {
                         val account = webDavSessionStore.find(video.remoteAccountId)
@@ -1392,14 +1632,16 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                                 playbackUri = resolved.location.url,
                                 requestHeaders = resolved.location.requestHeaders
                             ),
-                            isLoading = false,
+                            openingVideoUri = null,
+                            openingMessage = null,
                             notice = null
                         )
                     }
                 }.onFailure { error ->
                     _uiState.update {
                         it.copy(
-                            isLoading = false,
+                            openingVideoUri = null,
+                            openingMessage = null,
                             notice = error.message ?: "${source}暂时无法播放"
                         )
                     }
@@ -1412,14 +1654,21 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(notice = "这个百度网盘音视频缺少文件标识，请重新添加") }
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, notice = "正在连接百度网盘…") }
+        playRequestJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    openingVideoUri = video.uri,
+                    openingMessage = "正在连接百度网盘并准备播放…",
+                    notice = null
+                )
+            }
             runCatching { baiduClient.resolvePlaybackUrl(fileId) }
                 .onSuccess { playbackUri ->
                     _uiState.update {
                         it.copy(
                             currentVideo = video.copy(playbackUri = playbackUri),
-                            isLoading = false,
+                            openingVideoUri = null,
+                            openingMessage = null,
                             notice = null
                         )
                     }
@@ -1427,7 +1676,8 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
                 .onFailure { error ->
                     _uiState.update {
                         it.copy(
-                            isLoading = false,
+                            openingVideoUri = null,
+                            openingMessage = null,
                             notice = error.message ?: "百度网盘音视频暂时无法播放"
                         )
                     }
@@ -1488,7 +1738,8 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
             if (embedded) {
                 val location = embeddedOpenListManager.resolveMediaLocation(
                     requireNotNull(identity.remoteAccountId),
-                    path
+                    path,
+                    forceRefresh = identity.sourceType == VideoSourceType.QUARK_TV
                 ).location
                 CloudDownloadLocation(
                     url = location.url,
@@ -1511,6 +1762,12 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
 
     fun onEmbeddedCloudReconnected(sourceType: VideoSourceType) {
         if (!sourceType.isWebDav) return
+        val embeddedAccountId = when (sourceType) {
+            VideoSourceType.ALIYUN_WEBDAV -> EmbeddedOpenListManager.ACCOUNT_ID
+            VideoSourceType.QUARK_TV -> EmbeddedOpenListManager.QUARK_ACCOUNT_ID
+            else -> null
+        }
+        embeddedAccountId?.let(embeddedOpenListManager::invalidateMediaLocations)
         val activeVideo = _uiState.value.currentVideo
             ?.takeIf { it.sourceType == sourceType }
         val affectedUris = _uiState.value.videos
@@ -1555,7 +1812,14 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
         else this + ("User-Agent" to WebDavClient.USER_AGENT)
 
     fun closePlayer() {
-        _uiState.update { it.copy(currentVideo = null) }
+        playRequestJob?.cancel()
+        _uiState.update {
+            it.copy(
+                currentVideo = null,
+                openingVideoUri = null,
+                openingMessage = null
+            )
+        }
     }
 
     fun saveProgress(uri: String, positionMs: Long, durationMs: Long) {
@@ -1602,10 +1866,11 @@ class SweetVideoViewModel(application: Application) : AndroidViewModel(applicati
     private companion object {
         const val KEY_LAST_SELECTED_FOLDER = "last_selected_folder_id"
         const val KEY_QUARK_STREAMING_CACHE_MIGRATED = "quark_streaming_cache_migrated_v1"
+        const val KEY_FOLDER_SORT_LOCKED = "folder_sort_locked"
         const val MAX_REMOTE_METADATA_PROBES = 30
         const val REMOTE_METADATA_TIMEOUT_MS = 15_000L
-        const val WEBDAV_METADATA_BATCH_SIZE = 12
-        const val MAX_WEBDAV_METADATA_ATTEMPTS = 2
-        const val WEBDAV_METADATA_BATCH_PAUSE_MS = 180L
+        const val WEBDAV_METADATA_BATCH_SIZE = 24
+        const val MAX_WEBDAV_METADATA_ATTEMPTS = 3
+        const val WEBDAV_METADATA_BATCH_PAUSE_MS = 80L
     }
 }

@@ -43,6 +43,44 @@ class PlayerSeekRecoveryTest {
     }
 
     @Test
+    fun longMidStreamCloudBufferingRequestsFreshDirectUrl() {
+        assertEquals(
+            true,
+            shouldRetryCloudRebuffer(
+                remoteStreaming = true,
+                playbackState = Player.STATE_BUFFERING,
+                playWhenReady = true,
+                elapsedBufferingMs = 10_500,
+                positionMs = 30_000
+            )
+        )
+    }
+
+    @Test
+    fun pausedOrStartupBufferingDoesNotTriggerMidStreamRefresh() {
+        assertEquals(
+            false,
+            shouldRetryCloudRebuffer(
+                remoteStreaming = true,
+                playbackState = Player.STATE_BUFFERING,
+                playWhenReady = false,
+                elapsedBufferingMs = 30_000,
+                positionMs = 30_000
+            )
+        )
+        assertEquals(
+            false,
+            shouldRetryCloudRebuffer(
+                remoteStreaming = true,
+                playbackState = Player.STATE_BUFFERING,
+                playWhenReady = true,
+                elapsedBufferingMs = 30_000,
+                positionMs = 0
+            )
+        )
+    }
+
+    @Test
     fun pendingCloudSeekWinsWhenPlayerFallsBackToZero() {
         assertEquals(
             420_000L,

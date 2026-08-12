@@ -20,6 +20,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
     private val appContext = context.applicationContext
@@ -30,6 +31,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
     @Volatile private var cachedApi: OpenListApiClient? = null
     @Volatile private var cachedApiPort: Int = -1
     @Volatile private var cachedApiPassword: String? = null
+    private val mediaLocationCache = ConcurrentHashMap<String, CachedMediaLocation>()
 
     val isConfigured: Boolean
         get() = preferences.getBoolean(KEY_CONFIGURED, false)
@@ -122,15 +124,28 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
 
     suspend fun resolveMediaLocation(
         accountId: String,
-        path: String
+        path: String,
+        forceRefresh: Boolean = false
     ): EmbeddedMediaLocation {
+        val remotePath = normalizeWebDavPath(path)
+        val cacheKey = "$accountId:$remotePath"
+        if (!forceRefresh) {
+            val cached = mediaLocationCache[cacheKey]
+            val account = accountStore.find(accountId)
+            if (
+                cached != null &&
+                account != null &&
+                System.currentTimeMillis() - cached.resolvedAt < MEDIA_LOCATION_TTL_MS
+            ) {
+                return cached.location.copy(account = account)
+            }
+        }
         val account = ensureStarted(accountId)
         val mountPath = if (accountId == QUARK_ACCOUNT_ID) {
             OpenListApiClient.QUARK_MOUNT_PATH
         } else {
             OpenListApiClient.ALIYUN_MOUNT_PATH
         }
-        val remotePath = normalizeWebDavPath(path)
         val fullPath = if (remotePath == "/") mountPath else mountPath + remotePath
         val link = apiFor(account).resolveDirectLink(fullPath)
         val headers = if (accountId == QUARK_ACCOUNT_ID) {
@@ -146,7 +161,16 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
                 isDirect = true
             ),
             thumbnailUrl = link.thumbnailUrl
-        )
+        ).also { resolved ->
+            mediaLocationCache[cacheKey] = CachedMediaLocation(
+                location = resolved,
+                resolvedAt = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun invalidateMediaLocations(accountId: String) {
+        mediaLocationCache.keys.removeAll { it.startsWith("$accountId:") }
     }
 
     suspend fun connect(refreshToken: String): WebDavAccount {
@@ -157,6 +181,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
             ?: error("内置 OpenList 管理凭据已失效")
         OpenListApiClient("http://127.0.0.1:$port", adminPassword)
             .configureAliyun(refreshToken)
+        invalidateMediaLocations(ACCOUNT_ID)
         accountStore.setCurrent(account.id)
         preferences.edit().putBoolean(KEY_CONFIGURED, true).apply()
         return account
@@ -180,6 +205,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
         val connected = OpenListApiClient("http://127.0.0.1:$port", adminPassword)
             .pollQuarkQrLogin(session.storageId)
         if (!connected) return null
+        invalidateMediaLocations(QUARK_ACCOUNT_ID)
         preferences.edit().putBoolean(KEY_QUARK_CONFIGURED, true).apply()
         accountStore.setCurrent(account.id)
         return account
@@ -199,6 +225,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
                 }
             }
             preferences.edit().putBoolean(KEY_CONFIGURED, false).apply()
+            invalidateMediaLocations(ACCOUNT_ID)
         }
     }
 
@@ -216,6 +243,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
                 }
             }
             preferences.edit().putBoolean(KEY_QUARK_CONFIGURED, false).apply()
+            invalidateMediaLocations(QUARK_ACCOUNT_ID)
         }
     }
 
@@ -314,8 +342,11 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
                 .put("compress", false))
             .put("temp_dir", File(dataDir, "temp").absolutePath)
             .put("bleve_dir", File(dataDir, "bleve").absolutePath)
-            .put("auto_memory_limit", 64)
-            .put("max_concurrency", 16)
+            // The embedded service only serves a local read-only player. A
+            // smaller memory/concurrency budget avoids keeping a server-sized
+            // runtime resident while the library is idle.
+            .put("auto_memory_limit", 48)
+            .put("max_concurrency", 8)
             .put("tls_insecure_skip_verify", false)
             .put("s3", JSONObject().put("enable", false).put("port", -1).put("ssl", false))
             .put("ftp", JSONObject().put("enable", false).put("listen", ""))
@@ -359,6 +390,7 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
         private const val KEY_QUARK_CONFIGURED = "quark_tv_configured"
         private const val KEY_PORT = "http_port"
         private val GLOBAL_MUTEX = Mutex()
+        private const val MEDIA_LOCATION_TTL_MS = 45_000L
         private val RUNTIME_READY_ACCOUNTS = mutableSetOf<String>()
         @Volatile private var startError: String? = null
 
@@ -372,6 +404,11 @@ class EmbeddedOpenListManager(context: Context) : Event, LogCallback {
 
     }
 }
+
+private data class CachedMediaLocation(
+    val location: EmbeddedMediaLocation,
+    val resolvedAt: Long
+)
 
 data class EmbeddedMediaLocation(
     val account: WebDavAccount,

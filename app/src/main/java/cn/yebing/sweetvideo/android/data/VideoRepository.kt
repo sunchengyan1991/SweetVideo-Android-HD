@@ -65,16 +65,20 @@ class VideoRepository(private val context: Context) {
         folderId: String = HOME_FOLDER_ID
     ): ImportResult = withContext(Dispatchers.IO) {
         val migrated = readMigratedStorage()
+        val previousLibrary = readSnapshot(migrated) ?: buildFastPreview(migrated)
         val entries = migrated.entries.toMutableList()
+        val entryIndexByUri = entries.withIndex()
+            .associateTo(mutableMapOf()) { it.value.uri to it.index }
         val targetId = validFolderId(folderId, migrated.folders)
         var imported = 0
         var reassigned = 0
 
         uris.distinctBy(Uri::toString).forEach { uri ->
             val value = uri.toString()
-            val index = entries.indexOfFirst { it.uri == value }
-            if (index < 0) {
+            val index = entryIndexByUri[value]
+            if (index == null) {
                 entries += StoredEntry(value, targetId)
+                entryIndexByUri[value] = entries.lastIndex
                 imported++
             } else if (entries[index].folderId != targetId) {
                 entries[index] = entries[index].copy(folderId = targetId)
@@ -83,7 +87,7 @@ class VideoRepository(private val context: Context) {
         }
         writeEntries(entries)
         ImportResult(
-            library = loadLibraryInternal(entries, migrated.folders),
+            library = buildImportLibrary(entries, migrated.folders, previousLibrary),
             importedCount = imported,
             reassignedCount = reassigned
         )
@@ -94,7 +98,10 @@ class VideoRepository(private val context: Context) {
         folderId: String = HOME_FOLDER_ID
     ): ImportResult = withContext(Dispatchers.IO) {
         val migrated = readMigratedStorage()
+        val previousLibrary = readSnapshot(migrated) ?: buildFastPreview(migrated)
         val entries = migrated.entries.toMutableList()
+        val entryIndexByUri = entries.withIndex()
+            .associateTo(mutableMapOf()) { it.value.uri to it.index }
         val targetId = validFolderId(folderId, migrated.folders)
         var imported = 0
         var reassigned = 0
@@ -117,9 +124,10 @@ class VideoRepository(private val context: Context) {
                     thumbnailUrl = file.thumbnailUrl,
                     sourceResolutionHint = file.resolutionHint
                 )
-                val index = entries.indexOfFirst { it.uri == value }
-                if (index < 0) {
+                val index = entryIndexByUri[value]
+                if (index == null) {
                     entries += stored
+                    entryIndexByUri[value] = entries.lastIndex
                     imported++
                 } else {
                     val existing = entries[index]
@@ -141,7 +149,7 @@ class VideoRepository(private val context: Context) {
             }
         writeEntries(entries)
         ImportResult(
-            library = loadLibraryInternal(entries, migrated.folders),
+            library = buildImportLibrary(entries, migrated.folders, previousLibrary),
             importedCount = imported,
             reassignedCount = reassigned
         )
@@ -152,7 +160,10 @@ class VideoRepository(private val context: Context) {
         folderId: String = HOME_FOLDER_ID
     ): ImportResult = withContext(Dispatchers.IO) {
         val migrated = readMigratedStorage()
+        val previousLibrary = readSnapshot(migrated) ?: buildFastPreview(migrated)
         val entries = migrated.entries.toMutableList()
+        val entryIndexByUri = entries.withIndex()
+            .associateTo(mutableMapOf()) { it.value.uri to it.index }
         val folders = migrated.folders.toMutableList()
         val targetId = validFolderId(folderId, folders)
         val requestedRoots = request.directoryRoots
@@ -229,9 +240,10 @@ class VideoRepository(private val context: Context) {
                     thumbnailUrl = file.thumbnailUrl,
                     sourceResolutionHint = file.resolutionHint
                 )
-                val index = entries.indexOfFirst { it.uri == file.stableUri }
-                if (index < 0) {
+                val index = entryIndexByUri[file.stableUri]
+                if (index == null) {
                     entries += stored
+                    entryIndexByUri[file.stableUri] = entries.lastIndex
                     imported++
                 } else {
                     val existing = entries[index]
@@ -254,7 +266,7 @@ class VideoRepository(private val context: Context) {
         writeFolders(folders)
         writeEntries(entries)
         ImportResult(
-            library = loadLibraryInternal(entries, folders),
+            library = buildImportLibrary(entries, folders, previousLibrary),
             importedCount = imported,
             reassignedCount = reassigned
         )
@@ -265,7 +277,10 @@ class VideoRepository(private val context: Context) {
         folderId: String = HOME_FOLDER_ID
     ): ImportResult = withContext(Dispatchers.IO) {
         val migrated = readMigratedStorage()
+        val previousLibrary = readSnapshot(migrated) ?: buildFastPreview(migrated)
         val entries = migrated.entries.toMutableList()
+        val entryIndexByUri = entries.withIndex()
+            .associateTo(mutableMapOf()) { it.value.uri to it.index }
         val folders = migrated.folders.toMutableList()
         val targetId = validFolderId(folderId, folders)
         val requestedRoots = request.directoryRoots
@@ -335,9 +350,10 @@ class VideoRepository(private val context: Context) {
                     sourceTitle = file.name,
                     sourceSizeBytes = file.sizeBytes
                 )
-                val index = entries.indexOfFirst { it.uri == file.stableUri }
-                if (index < 0) {
+                val index = entryIndexByUri[file.stableUri]
+                if (index == null) {
                     entries += stored
+                    entryIndexByUri[file.stableUri] = entries.lastIndex
                     imported++
                 } else {
                     val existing = entries[index]
@@ -356,7 +372,7 @@ class VideoRepository(private val context: Context) {
         writeFolders(folders)
         writeEntries(entries)
         ImportResult(
-            library = loadLibraryInternal(entries, folders),
+            library = buildImportLibrary(entries, folders, previousLibrary),
             importedCount = imported,
             reassignedCount = reassigned
         )
@@ -460,14 +476,14 @@ class VideoRepository(private val context: Context) {
             )
         }
 
-    suspend fun renameFolder(folderId: String, name: String): Pair<LibraryData, Boolean> =
+    /** Folder-only mutations must not rebuild local video metadata. */
+    suspend fun renameFolder(folderId: String, name: String): Pair<List<LibraryFolder>, Boolean> =
         withContext(Dispatchers.IO) {
-            val migrated = readMigratedStorage()
-            val folders = migrated.folders.toMutableList()
+            val folders = readFolders().toMutableList()
             val index = folders.indexOfFirst { it.id == folderId }
             val cleanName = name.trim()
             if (index < 0 || folderId == HOME_FOLDER_ID || cleanName.isEmpty()) {
-                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                return@withContext folders to false
             }
             val current = folders[index]
             val duplicate = folders.any {
@@ -475,20 +491,23 @@ class VideoRepository(private val context: Context) {
                     it.name.equals(cleanName, ignoreCase = true)
             }
             if (duplicate) {
-                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                return@withContext folders to false
             }
             folders[index] = current.copy(name = cleanName)
             writeFolders(folders)
-            loadLibraryInternal(migrated.entries, folders) to true
+            folders to true
         }
 
-    suspend fun moveFolder(folderId: String, parentId: String?): Pair<LibraryData, Boolean> =
+    /** Moving a virtual folder changes only hierarchy metadata, never the media entries. */
+    suspend fun moveFolder(
+        folderId: String,
+        parentId: String?
+    ): Pair<List<LibraryFolder>, Boolean> =
         withContext(Dispatchers.IO) {
-            val migrated = readMigratedStorage()
-            val folders = migrated.folders.toMutableList()
+            val folders = readFolders().toMutableList()
             val index = folders.indexOfFirst { it.id == folderId }
             if (index < 0 || folderId == HOME_FOLDER_ID) {
-                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                return@withContext folders to false
             }
             val safeParentId = when {
                 parentId == null -> null
@@ -500,7 +519,7 @@ class VideoRepository(private val context: Context) {
             val visited = mutableSetOf<String>()
             while (cursor != null && cursor != HOME_FOLDER_ID && visited.add(cursor)) {
                 if (cursor == folderId) {
-                    return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                    return@withContext folders to false
                 }
                 cursor = folders.firstOrNull { it.id == cursor }?.parentId
             }
@@ -510,7 +529,7 @@ class VideoRepository(private val context: Context) {
                     it.name.equals(current.name, ignoreCase = true)
             }
             if (duplicate) {
-                return@withContext loadLibraryInternal(migrated.entries, folders) to false
+                return@withContext folders to false
             }
             val nextSortOrder = folders
                 .filter { it.id != folderId && sameFolderLevel(it.parentId, safeParentId) }
@@ -522,7 +541,7 @@ class VideoRepository(private val context: Context) {
                 sortOrder = nextSortOrder
             )
             writeFolders(folders)
-            loadLibraryInternal(migrated.entries, folders) to true
+            folders to true
         }
 
     suspend fun reorderFolder(folderId: String, targetIndex: Int): List<LibraryFolder> =
@@ -612,10 +631,11 @@ class VideoRepository(private val context: Context) {
         parentId: String = HOME_FOLDER_ID
     ): ImportResult = withContext(Dispatchers.IO) {
         val migrated = readMigratedStorage()
+        val previousLibrary = readSnapshot(migrated) ?: buildFastPreview(migrated)
         val entries = migrated.entries.toMutableList()
         val folders = migrated.folders.toMutableList()
         val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return@withContext ImportResult(loadLibraryInternal(entries, folders))
+            ?: return@withContext ImportResult(previousLibrary)
 
         val safeParentId = validParentId(parentId, folders)
         val rootName = root.name?.trim()?.takeIf(String::isNotEmpty) ?: "本地文件夹"
@@ -679,7 +699,7 @@ class VideoRepository(private val context: Context) {
         writeFolders(folders)
         writeEntries(entries)
         ImportResult(
-            library = loadLibraryInternal(entries, folders),
+            library = buildImportLibrary(entries, folders, previousLibrary),
             importedCount = imported,
             reassignedCount = reassigned,
             folderCount = folders.size - initialFolderCount + 1,
@@ -804,6 +824,62 @@ class VideoRepository(private val context: Context) {
         }
         writeSnapshot(videos)
         return LibraryData(videos, migrated.folders)
+    }
+
+    /**
+     * Imports must not re-open every existing local video with MediaMetadataRetriever.
+     * Reuse the current snapshot for existing rows and resolve metadata only for newly
+     * imported local files. Cloud rows are cheap to rebuild from their persisted data.
+     */
+    private fun buildImportLibrary(
+        entries: List<StoredEntry>,
+        folders: List<LibraryFolder>,
+        previousLibrary: LibraryData
+    ): LibraryData {
+        val previousByUri = previousLibrary.videos.associateBy(VideoItem::uri)
+        val folderNames = folders.associate { it.id to it.name }
+        val progress = readLongMap(KEY_PROGRESS)
+        val durations = readLongMap(KEY_DURATIONS)
+        val recent = readLongMap(KEY_LAST_PLAYED)
+        val videos = entries.mapNotNull { entry ->
+            val folderName = folderNames[entry.folderId] ?: "首页"
+            val storedPosition = progress.optLong(entry.uri, 0)
+            val storedDuration = durations.optLong(entry.uri, 0)
+            val lastPlayed = recent.optLong(entry.uri, 0)
+            when {
+                entry.isCloud -> entry.toCloudVideo(
+                    folder = folderName,
+                    storedPosition = storedPosition,
+                    lastPlayed = lastPlayed
+                ).let { video ->
+                    video.copy(durationMs = maxOf(video.durationMs, storedDuration))
+                }
+                previousByUri[entry.uri] != null -> previousByUri.getValue(entry.uri).copy(
+                    folderId = entry.folderId,
+                    folder = folderName,
+                    subtitleUri = entry.subtitleUri,
+                    positionMs = storedPosition,
+                    durationMs = maxOf(
+                        previousByUri.getValue(entry.uri).durationMs,
+                        storedDuration
+                    ),
+                    lastPlayedAt = lastPlayed
+                )
+                else -> resolveVideo(
+                    uri = Uri.parse(entry.uri),
+                    folderId = entry.folderId,
+                    folder = folderName,
+                    customTitle = entry.customTitle,
+                    subtitleUri = entry.subtitleUri,
+                    storedPosition = storedPosition,
+                    lastPlayed = lastPlayed
+                )?.let { video ->
+                    video.copy(durationMs = maxOf(video.durationMs, storedDuration))
+                }
+            }
+        }
+        writeSnapshot(videos)
+        return LibraryData(videos, folders)
     }
 
     private fun buildFastPreview(migrated: MigratedStorage): LibraryData {

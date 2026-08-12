@@ -86,7 +86,7 @@
 - [ ] 20/60+ 缓存任务重启恢复，令牌刷新后继续下载。
 - [ ] 退出账号后已缓存文件仍可播放。
 - [ ] 网络日志不包含 refresh token、账号密码或本机管理凭据。
-- [x] `testDebugUnitTest`、`assembleDebug`、`lintDebug`、`assembleRelease` 全部通过（发布候选 101/101 单测）。
+- [x] `testDebugUnitTest`、`assembleDebug`、`lintDebug`、`assembleRelease` 全部通过（v1.12.0 发布候选 111/111 单测）。
 
 ## 下一步验收条件
 

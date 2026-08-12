@@ -240,6 +240,25 @@ class SweetVideoUiStateTest {
         assertFalse(shouldRefreshBaiduVideoMetadata(audio))
     }
 
+    @Test
+    fun sortLockBlocksEveryFolderMovePolicy() {
+        assertFalse(canMoveFolders(SweetVideoUiState(folderSortLocked = true)))
+        assertTrue(canMoveFolders(SweetVideoUiState(folderSortLocked = false)))
+    }
+
+    @Test
+    fun backgroundImportKeepsExistingLibraryVisible() {
+        val populated = SweetVideoUiState(
+            videos = videos,
+            folders = listOf(root),
+            isLoading = true,
+            isImporting = true
+        )
+
+        assertFalse(shouldShowLibraryLoadingSkeleton(populated))
+        assertTrue(shouldShowLibraryLoadingSkeleton(SweetVideoUiState(isLoading = true)))
+    }
+
     private fun state(selectedFolderId: String) = SweetVideoUiState(
         videos = videos,
         folders = listOf(secondUnit, lesson, root, firstUnit),
