@@ -3,21 +3,21 @@
 > 快照日期：2026-08-12
 > 项目目录：`/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android`
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> 当前分支：`codex/folder-management-performance`（`outputs/` 继续保持未跟踪，不提交或清理）
-> 当前版本：`1.12.0-hd`（versionCode 19，发布候选）
-> 正式发布：[v1.11.0](https://github.com/sunchengyan1991/SweetVideo-Android-HD/releases/tag/v1.11.0)，APK：`SweetVideo-HD-v1.11.0.apk`
-> 发布源码：PR [#7](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/7)，实现提交 `55c6b77`，合并提交 `711b85e`
-> 当前状态：v1.11.0 已正式发布；用户于 2026-08-12 明确要求把其后的 P1-P3、夸克 HLS/离线缓存、文件夹管理和大批量导入修复升级为 v1.12.0 并发布。发布完成前仍按候选处理，不得提前写成正式 Release。
+> 当前分支：`main`（`outputs/` 继续保持未跟踪，不提交或清理）
+> 当前版本：`1.12.0-hd`（versionCode 19）
+> 正式发布：[v1.12.0](https://github.com/sunchengyan1991/SweetVideo-Android-HD/releases/tag/v1.12.0)，APK：`SweetVideo-HD-v1.12.0.apk`
+> 发布源码：PR [#8](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/8)，实现提交 `11b3b29`，合并提交 `2ce3d7d`
+> 当前状态：v1.12.0 已按用户明确指令正式发布。P1-P3、夸克 HLS/并行离线缓存、文件夹管理性能、拖动与锁定排序、大批量导入不空白修复均已进入 `main`；夸克继续标注实验功能，五六百条真实手机原始数据导入仍需用户最终验收。
 
-### 2026-08-12 文件夹管理与大批量导入候选
+### 2026-08-12 文件夹管理与大批量导入发布
 
 - 移动、重命名文件夹不再触发全媒体库的本地视频元数据扫描；先更新界面，再只持久化文件夹层级，因此包含 200+ 视频的文件夹操作不再等待全部视频重新解析。
 - 子文件夹按名称排序使用中文 Collator 与数字自然排序；新增手动拖动多级排序、升降序切换和排序锁定。拖动仅在手动排序且未锁定时启用，原“向上/向下移动”作为兼容入口保留。
 - 排序锁会拦截拖动、向上/向下调整以及“移动文件夹”改变父级，提示“文件夹排序已锁定，请解除排序锁定后再移动”；模拟器已实际验证该提示，测试后恢复为未锁定。
 - 本地、百度、阿里及夸克导入统一改为串行后台任务；导入期间保留已有文件夹和视频列表，只在底部显示轻量的后台导入提示，不再把首页切到全屏加载/空白状态。
 - 仓库导入时复用已有媒体快照，用 URI 索引替代逐条线性查找，并且只为新增本地视频读取 `MediaMetadataRetriever`；五六百条新增记录不会连带重新扫描原有几百条视频。
-- 完整执行 `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；111/111 单元测试、Debug、未签名 Release和 Lint 通过。Debug APK SHA-256：`cb0ae6126036d8e410bd5869c85d5196c160a3d32e14177f3c575040990a3644`。
-- 最新 Debug APK 已覆盖安装到 MuMu Android 12 模拟器，原 441 条媒体和文件夹仍可见。尚未在真实手机重新执行一次 3 个文件夹/五六百条本地视频导入，因此该规模的最终耗时仍需用户用原数据验收。
+- 完整执行 `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；111/111 单元测试、Debug、未签名 Release 和 Lint 通过。正式 APK SHA-256：`bf3a67bed890d972536e595ab9154cad1e8e1857642003080b9ab789517c162e`。
+- v1.12.0 APK 已覆盖安装到 MuMu Android 12 模拟器，系统确认 `versionCode 19` / `versionName 1.12.0-hd`，原 441 条媒体和文件夹仍可见。尚未在真实手机重新执行一次 3 个文件夹/五六百条本地视频导入，因此该规模的最终耗时仍需用户用原数据验收。
 
 ## 1. 项目目标
 
@@ -83,7 +83,11 @@ Android 手机/平板播放器，复刻并持续优化鸿蒙版 SweetVideo 的�
 
 ## 5. 当前版本、构建与发布证据
 
-- `app/build.gradle.kts`：当前发布候选为 `versionName = "1.12.0-hd"`，`versionCode = 19`，仅 `arm64-v8a`；下列 v1.11.0 记录保留为历史发布证据。
+- `app/build.gradle.kts`：当前正式版为 `versionName = "1.12.0-hd"`，`versionCode = 19`，仅 `arm64-v8a`。
+- 发布 APK：`outputs/SweetVideo-HD-v1.12.0.apk`（本地 `outputs/` 未跟踪，不提交），80,954,295 bytes；GitHub 服务端附件大小一致。
+- APK SHA-256：`bf3a67bed890d972536e595ab9154cad1e8e1857642003080b9ab789517c162e`；GitHub 服务端 digest 及重新下载后的本地校验均一致。
+- APK 签名：v2 有效；证书 SHA-256：`33e30a011d9f80fad340aa6496f2e2acbbfd119569ad9b3111fcdc6be69d5904`，与上一正式版升级链一致。
+- v1.12.0 标签指向合并提交 `2ce3d7d9a90ded41f0a4103a9a8028615b67dbf3`；Release 非草稿、非预发布，PR #8 已合并。下列 v1.11.0 记录保留为历史发布证据。
 - 发布 APK：`outputs/SweetVideo-HD-v1.11.0.apk`（本地 `outputs/` 未跟踪，不提交），80,790,451 bytes。
 - APK SHA-256：`e0f074091996e88a4ec6027665c6c676b9811f550026d972acffd9ba9b95857a`。
 - APK 签名：apksig 独立校验通过，v2 有效；证书 SHA-256：`33e30a011d9f80fad340aa6496f2e2acbbfd119569ad9b3111fcdc6be69d5904`，与 v1.10.0 一致，可覆盖升级。
