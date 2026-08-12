@@ -11,10 +11,14 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.cloudLabel
 import cn.yebing.sweetvideo.android.model.isWebDav
 import cn.yebing.sweetvideo.android.model.resolutionTagFor
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +34,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class CloudDownloadIdentity(
     val sourceType: VideoSourceType,
@@ -57,6 +63,9 @@ data class OfflineCacheStatus(
     val downloadedBytes: Long = 0,
     val totalBytes: Long = 0,
     val message: String? = null,
+    val bytesPerSecond: Long = 0,
+    val sourceLabel: String? = null,
+    val updatedAt: Long = 0,
     val width: Int = 0,
     val height: Int = 0,
     val localPlaybackUri: String? = null
@@ -70,6 +79,13 @@ data class OfflineCacheStatus(
 
     val resolutionTag: String?
         get() = resolutionTagFor(width, height)
+
+    val etaSeconds: Long?
+        get() = if (bytesPerSecond > 0 && totalBytes > downloadedBytes) {
+            (totalBytes - downloadedBytes + bytesPerSecond - 1) / bytesPerSecond
+        } else {
+            null
+        }
 }
 
 data class OfflineCacheMoveResult(
@@ -97,12 +113,17 @@ class OfflineCacheManager(
     private val preferences =
         appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val queueMutex = GLOBAL_QUEUE_MUTEX
+    private val quarkDownloader = QuarkParallelDownloader()
+    private val quarkJobs = ConcurrentHashMap<String, Job>()
+    @Volatile
+    private var downloadScope: CoroutineScope? = null
     private val _maxConcurrentDownloads = MutableStateFlow(readConcurrency())
     val maxConcurrentDownloads: StateFlow<Int> = _maxConcurrentDownloads.asStateFlow()
     private val _statuses = MutableStateFlow(loadInitialStatuses())
     val statuses: StateFlow<Map<String, OfflineCacheStatus>> = _statuses.asStateFlow()
 
     fun startMonitoring(scope: CoroutineScope) {
+        downloadScope = scope
         scope.launch(Dispatchers.IO) {
             while (isActive) {
                 runCatching {
@@ -175,10 +196,14 @@ class OfflineCacheManager(
                 if (task.sourceType == sourceType && task.state == OfflineCacheState.FAILED) {
                     tasks[index] = task.copy(
                         downloadId = null,
+                        customDownload = false,
+                        parallelDisabled = false,
                         state = OfflineCacheState.QUEUED,
                         attempts = 0,
                         updatedAt = now,
                         lastProgressAt = now,
+                        transferStartedAt = 0,
+                        transferStartBytes = 0,
                         nextAttemptAt = 0,
                         message = "账号已重新连接，正在恢复缓存"
                     )
@@ -207,16 +232,21 @@ class OfflineCacheManager(
             tasks.indices.forEach { index ->
                 val task = tasks[index]
                 if (task.sourceType != sourceType) return@forEach
+                quarkJobs.remove(task.videoUri)?.cancel()
                 task.downloadId?.let { runCatching { downloadManager.remove(it) } }
                 deleteIncompleteDestination(task.path)
                 tasks[index] = task.copy(
                     downloadId = null,
+                    customDownload = false,
+                    parallelDisabled = false,
                     state = OfflineCacheState.QUEUED,
                     downloadedBytes = 0,
                     totalBytes = 0,
                     attempts = 0,
                     updatedAt = now,
                     lastProgressAt = now,
+                    transferStartedAt = 0,
+                    transferStartBytes = 0,
                     nextAttemptAt = 0,
                     message = "下载线路已优化，正在重新开始缓存"
                 )
@@ -244,6 +274,7 @@ class OfflineCacheManager(
         queueMutex.withLock {
             val tasks = readTasks().toMutableList()
             val task = tasks.firstOrNull { it.videoUri == videoUri } ?: return@withLock
+            quarkJobs.remove(videoUri)?.cancel()
             task.downloadId?.let { runCatching { downloadManager.remove(it) } }
             deleteIncompleteDestination(task.path)
             tasks.removeAll { it.videoUri == videoUri }
@@ -260,6 +291,7 @@ class OfflineCacheManager(
             val tasks = readTasks().toMutableList()
             val matches = tasks.filter { it.videoUri in targets }
             matches.forEach { task ->
+                quarkJobs.remove(task.videoUri)?.cancel()
                 task.downloadId?.let { runCatching { downloadManager.remove(it) } }
                 deleteIncompleteDestination(task.path)
             }
@@ -370,10 +402,26 @@ class OfflineCacheManager(
         val completed = readCompleted()
         val now = System.currentTimeMillis()
         var changed = false
+        val parallelLaunches = mutableListOf<CacheTask>()
 
         tasks.toList().forEach { original ->
             val index = tasks.indexOfFirst { it.videoUri == original.videoUri }
-            if (index < 0 || original.downloadId == null) return@forEach
+            if (index < 0) return@forEach
+            if (original.customDownload) {
+                if (!quarkJobs.containsKey(original.videoUri) && downloadScope != null) {
+                    val resumed = original.copy(
+                        updatedAt = now,
+                        transferStartedAt = now,
+                        transferStartBytes = original.downloadedBytes,
+                        message = "正在恢复夸克并行缓存"
+                    )
+                    tasks[index] = resumed
+                    parallelLaunches += resumed
+                    changed = true
+                }
+                return@forEach
+            }
+            if (original.downloadId == null) return@forEach
             val reconciled = reconcileSystemTask(original, completed, now)
             when {
                 reconciled == null -> {
@@ -387,13 +435,13 @@ class OfflineCacheManager(
             }
         }
 
-        val activeCount = tasks.count { it.downloadId != null }
+        val activeCount = tasks.count { it.downloadId != null || it.customDownload }
         val candidates = OfflineCacheQueuePolicy.selectNext(
             tasks = tasks,
             maxConcurrent = _maxConcurrentDownloads.value,
             activeCount = activeCount,
             isEligible = {
-                    it.downloadId == null &&
+                    it.downloadId == null && !it.customDownload &&
                         it.state == OfflineCacheState.QUEUED &&
                         it.nextAttemptAt <= now
             },
@@ -403,7 +451,27 @@ class OfflineCacheManager(
             candidates.forEach { candidate ->
                 val index = tasks.indexOfFirst { it.videoUri == candidate.videoUri }
                 if (index < 0) return@forEach
-                tasks[index] = submitTask(candidate, now)
+                if (
+                    candidate.sourceType == VideoSourceType.QUARK_TV &&
+                    !candidate.parallelDisabled &&
+                    downloadScope != null
+                ) {
+                    val accelerated = candidate.copy(
+                        customDownload = true,
+                        state = OfflineCacheState.DOWNLOADING,
+                        attempts = candidate.attempts + 1,
+                        updatedAt = now,
+                        lastProgressAt = now,
+                        transferStartedAt = now,
+                        transferStartBytes = candidate.downloadedBytes,
+                        nextAttemptAt = 0,
+                        message = "夸克 3 路加速缓存准备中"
+                    )
+                    tasks[index] = accelerated
+                    parallelLaunches += accelerated
+                } else {
+                    tasks[index] = submitTask(candidate, now)
+                }
                 changed = true
             }
         }
@@ -414,6 +482,7 @@ class OfflineCacheManager(
         }
         validateCompleted(completed)
         publishStatuses(tasks)
+        parallelLaunches.distinctBy(CacheTask::videoUri).forEach(::launchQuarkDownload)
     }
 
     private fun reconcileSystemTask(
@@ -445,7 +514,10 @@ class OfflineCacheManager(
             return when (systemState) {
                 DownloadManager.STATUS_SUCCESSFUL -> {
                     val file = File(task.path)
-                    if (file.isFile && file.length() > 0) {
+                    if (task.sourceType == VideoSourceType.QUARK_TV && file.isHlsPlaylist()) {
+                        runCatching { file.delete() }
+                        retryOrFail(task, "夸克线路只返回播放清单，已停止无效缓存", now)
+                    } else if (file.isFile && file.length() > 0) {
                         writeCompletedEntry(
                             completed = completed,
                             videoUri = task.videoUri,
@@ -517,6 +589,170 @@ class OfflineCacheManager(
         }
     }
 
+    private fun launchQuarkDownload(task: CacheTask) {
+        val scope = downloadScope ?: return
+        if (quarkJobs.containsKey(task.videoUri)) return
+        val downloaded = AtomicLong(task.downloadedBytes)
+        val total = AtomicLong(task.totalBytes)
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val reporter = launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(PARALLEL_PROGRESS_INTERVAL_MS)
+                    persistParallelProgress(task.videoUri, downloaded.get(), total.get())
+                }
+            }
+            try {
+                val location = resolveDownload(
+                    CloudDownloadIdentity(
+                        sourceType = task.sourceType,
+                        remoteFileId = task.remoteFileId,
+                        remoteAccountId = task.remoteAccountId,
+                        remotePath = task.remotePath
+                    )
+                )
+                val size = quarkDownloader.download(
+                    location = location,
+                    destination = File(task.path)
+                ) { current, expected ->
+                    downloaded.set(current)
+                    total.set(expected)
+                }
+                downloaded.set(size)
+                total.set(size)
+                persistParallelProgress(task.videoUri, size, size)
+                completeParallelDownload(task.videoUri)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (unsupported: ParallelRangeUnsupportedException) {
+                if (unsupported.allowSystemFallback) {
+                    fallbackParallelDownload(task.videoUri, unsupported.message)
+                } else {
+                    retryParallelDownload(task.videoUri, unsupported.message)
+                }
+            } catch (error: Exception) {
+                retryParallelDownload(task.videoUri, error.message)
+            } finally {
+                reporter.cancel()
+                quarkJobs.remove(task.videoUri)
+                runCatching { reconcileNow() }
+            }
+        }
+        val previous = quarkJobs.putIfAbsent(task.videoUri, job)
+        if (previous == null) job.start() else job.cancel()
+    }
+
+    private suspend fun persistParallelProgress(
+        videoUri: String,
+        downloadedBytes: Long,
+        totalBytes: Long
+    ) {
+        queueMutex.withLock {
+            val tasks = readTasks().toMutableList()
+            val index = tasks.indexOfFirst { it.videoUri == videoUri && it.customDownload }
+            if (index < 0) return@withLock
+            val current = tasks[index]
+            val now = System.currentTimeMillis()
+            tasks[index] = current.copy(
+                state = OfflineCacheState.DOWNLOADING,
+                downloadedBytes = downloadedBytes.coerceAtLeast(0),
+                totalBytes = when {
+                    totalBytes > 0 -> totalBytes
+                    totalBytes == QuarkParallelDownloader.UNKNOWN_TOTAL_BYTES -> 0
+                    else -> current.totalBytes
+                },
+                updatedAt = now,
+                lastProgressAt = if (downloadedBytes > current.downloadedBytes) {
+                    now
+                } else {
+                    current.lastProgressAt
+                },
+                message = "夸克 3 路加速缓存中"
+            )
+            writeTasks(tasks)
+            publishStatuses(tasks)
+        }
+    }
+
+    private suspend fun completeParallelDownload(videoUri: String) {
+        queueMutex.withLock {
+            val tasks = readTasks().toMutableList()
+            val index = tasks.indexOfFirst { it.videoUri == videoUri }
+            if (index < 0) return@withLock
+            val task = tasks[index]
+            val destination = File(task.path)
+            check(destination.isFile && destination.length() > 0) {
+                "夸克缓存文件写入失败"
+            }
+            val completed = readCompleted()
+            writeCompletedEntry(
+                completed = completed,
+                videoUri = task.videoUri,
+                location = Uri.fromFile(destination).toString(),
+                title = task.title.ifBlank { destination.name }
+            )
+            tasks.removeAt(index)
+            writeTasks(tasks)
+            writeCompleted(completed)
+            publishStatuses(tasks)
+        }
+    }
+
+    private suspend fun fallbackParallelDownload(videoUri: String, reason: String?) {
+        queueMutex.withLock {
+            val tasks = readTasks().toMutableList()
+            val index = tasks.indexOfFirst { it.videoUri == videoUri }
+            if (index < 0) return@withLock
+            val current = tasks[index]
+            deleteIncompleteDestination(current.path)
+            val now = System.currentTimeMillis()
+            tasks[index] = current.copy(
+                downloadId = null,
+                customDownload = false,
+                parallelDisabled = true,
+                state = OfflineCacheState.QUEUED,
+                downloadedBytes = 0,
+                totalBytes = 0,
+                attempts = 0,
+                updatedAt = now,
+                lastProgressAt = now,
+                transferStartedAt = 0,
+                transferStartBytes = 0,
+                nextAttemptAt = 0,
+                message = "3 路加速不可用，已回退系统缓存${reason?.let { "：$it" }.orEmpty()}"
+            )
+            writeTasks(tasks)
+            publishStatuses(tasks)
+        }
+    }
+
+    private suspend fun retryParallelDownload(videoUri: String, reason: String?) {
+        queueMutex.withLock {
+            val tasks = readTasks().toMutableList()
+            val index = tasks.indexOfFirst { it.videoUri == videoUri }
+            if (index < 0) return@withLock
+            val current = tasks[index]
+            val now = System.currentTimeMillis()
+            tasks[index] = if (current.attempts >= MAX_ATTEMPTS) {
+                current.copy(
+                    customDownload = false,
+                    state = OfflineCacheState.FAILED,
+                    updatedAt = now,
+                    message = reason ?: "夸克加速缓存失败"
+                )
+            } else {
+                current.copy(
+                    customDownload = false,
+                    state = OfflineCacheState.QUEUED,
+                    updatedAt = now,
+                    nextAttemptAt = now + retryDelay(current.attempts.coerceAtLeast(1)),
+                    message = reason ?: "夸克加速缓存失败，正在断点重试"
+                )
+            }
+            writeTasks(tasks)
+            publishStatuses(tasks)
+        }
+    }
+
     private suspend fun submitTask(task: CacheTask, now: Long): CacheTask {
         val destination = File(task.path)
         destination.parentFile?.mkdirs()
@@ -561,6 +797,8 @@ class OfflineCacheManager(
                 attempts = task.attempts + 1,
                 updatedAt = now,
                 lastProgressAt = now,
+                transferStartedAt = now,
+                transferStartBytes = task.downloadedBytes,
                 nextAttemptAt = 0,
                 message = "等待开始缓存"
             )
@@ -635,12 +873,22 @@ class OfflineCacheManager(
         }
         if (completedChanged) writeCompleted(completed)
         tasks.forEach { task ->
+            val elapsedMs = (task.updatedAt - task.transferStartedAt).coerceAtLeast(0L)
+            val transferred = (task.downloadedBytes - task.transferStartBytes).coerceAtLeast(0L)
+            val bytesPerSecond = if (task.transferStartedAt > 0 && elapsedMs >= 1_000L) {
+                (transferred * 1_000L / elapsedMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
             result[task.videoUri] = OfflineCacheStatus(
                 videoUri = task.videoUri,
                 state = task.state,
                 downloadedBytes = task.downloadedBytes,
                 totalBytes = task.totalBytes,
-                message = task.message
+                message = task.message,
+                bytesPerSecond = bytesPerSecond,
+                sourceLabel = task.sourceType.cloudLabel,
+                updatedAt = task.updatedAt
             )
         }
         _statuses.value = result
@@ -681,12 +929,21 @@ class OfflineCacheManager(
             }
         }
         tasks.forEach { task ->
+            val elapsedMs = (task.updatedAt - task.transferStartedAt).coerceAtLeast(0L)
+            val transferred = (task.downloadedBytes - task.transferStartBytes).coerceAtLeast(0L)
             result[task.videoUri] = OfflineCacheStatus(
                 videoUri = task.videoUri,
                 state = task.state,
                 downloadedBytes = task.downloadedBytes,
                 totalBytes = task.totalBytes,
-                message = task.message
+                message = task.message,
+                bytesPerSecond = if (task.transferStartedAt > 0 && elapsedMs >= 1_000L) {
+                    transferred * 1_000L / elapsedMs
+                } else {
+                    0L
+                },
+                sourceLabel = task.sourceType.cloudLabel,
+                updatedAt = task.updatedAt
             )
         }
         return result
@@ -924,7 +1181,15 @@ class OfflineCacheManager(
         if (path.isBlank()) return
         val file = File(path)
         if (file.isFile) runCatching { file.delete() }
+        runCatching { QuarkParallelDownloader.deleteArtifacts(file) }
     }
+
+    private fun File.isHlsPlaylist(): Boolean = isFile && runCatching {
+        inputStream().buffered().use { input ->
+            val signature = ByteArray(HLS_SIGNATURE.size)
+            input.read(signature) == signature.size && signature.contentEquals(HLS_SIGNATURE)
+        }
+    }.getOrDefault(false)
 
     private fun createUniqueFile(directory: DocumentFile, title: String): DocumentFile? {
         val safeTitle = title.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank {
@@ -1031,10 +1296,14 @@ class OfflineCacheManager(
         val downloadedBytes: Long = 0,
         val state: OfflineCacheState = OfflineCacheState.QUEUED,
         val downloadId: Long? = null,
+        val customDownload: Boolean = false,
+        val parallelDisabled: Boolean = false,
         val attempts: Int = 0,
         val createdAt: Long,
         val updatedAt: Long,
         val lastProgressAt: Long,
+        val transferStartedAt: Long = 0,
+        val transferStartBytes: Long = 0,
         val nextAttemptAt: Long = 0,
         val message: String? = null
     ) {
@@ -1050,10 +1319,14 @@ class OfflineCacheManager(
             .put("downloadedBytes", downloadedBytes)
             .put("state", state.name)
             .put("downloadId", downloadId ?: 0)
+            .put("customDownload", customDownload)
+            .put("parallelDisabled", parallelDisabled)
             .put("attempts", attempts)
             .put("createdAt", createdAt)
             .put("updatedAt", updatedAt)
             .put("lastProgressAt", lastProgressAt)
+            .put("transferStartedAt", transferStartedAt)
+            .put("transferStartBytes", transferStartBytes)
             .put("nextAttemptAt", nextAttemptAt)
             .put("message", message ?: "")
     }
@@ -1088,10 +1361,14 @@ class OfflineCacheManager(
                 OfflineCacheState.valueOf(optString("state"))
             }.getOrDefault(OfflineCacheState.QUEUED),
             downloadId = optLong("downloadId", 0).takeIf { it > 0 },
+            customDownload = optBoolean("customDownload", false),
+            parallelDisabled = optBoolean("parallelDisabled", false),
             attempts = optInt("attempts", 0).coerceAtLeast(0),
             createdAt = optLong("createdAt", now),
             updatedAt = optLong("updatedAt", now),
             lastProgressAt = optLong("lastProgressAt", now),
+            transferStartedAt = optLong("transferStartedAt", 0),
+            transferStartBytes = optLong("transferStartBytes", 0).coerceAtLeast(0),
             nextAttemptAt = optLong("nextAttemptAt", 0),
             message = optString("message").takeIf(String::isNotBlank)
         )
@@ -1111,6 +1388,8 @@ class OfflineCacheManager(
         private const val DEFAULT_CONCURRENCY = 3
         private const val MAX_ATTEMPTS = 4
         private const val MONITOR_INTERVAL_MS = 1_000L
+        private const val PARALLEL_PROGRESS_INTERVAL_MS = 750L
+        private val HLS_SIGNATURE = "#EXTM3U".toByteArray(Charsets.US_ASCII)
         private const val STALLED_DOWNLOAD_MS = 15 * 60_000L
         private const val BASE_RETRY_DELAY_MS = 5_000L
         private const val MAX_RETRY_DELAY_MS = 60_000L

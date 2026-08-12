@@ -1,17 +1,27 @@
 # 流心播放器 HD（Android）项目交接
 
-> 快照日期：2026-08-10
+> 快照日期：2026-08-12
 > 项目目录：`/Users/sunchengyan/Documents/Codex/2026-07-27/yebingiscn-sweetvideo-https-github-com-yebingiscn/work/SweetVideo-Android`
 > GitHub：https://github.com/sunchengyan1991/SweetVideo-Android-HD
-> 当前分支：`main`（`outputs/` 继续保持未跟踪，不提交或清理）
-> 当前版本：`1.11.0-hd`（versionCode 18）
+> 当前分支：`codex/folder-management-performance`（`outputs/` 继续保持未跟踪，不提交或清理）
+> 当前版本：`1.12.0-hd`（versionCode 19，发布候选）
 > 正式发布：[v1.11.0](https://github.com/sunchengyan1991/SweetVideo-Android-HD/releases/tag/v1.11.0)，APK：`SweetVideo-HD-v1.11.0.apk`
 > 发布源码：PR [#7](https://github.com/sunchengyan1991/SweetVideo-Android-HD/pull/7)，实现提交 `55c6b77`，合并提交 `711b85e`
-> 当前状态：v1.11.0 已按用户明确指令发布。源码、101项单测、Debug/Release/Lint、APK v2 签名、版本信息及 GitHub 服务端附件哈希均已验证；夸克转码线路尚未完成第二轮真实账号真机验收，因此继续标记为实验功能并披露第三方令牌、账号风控、接口失效和限速风险。
+> 当前状态：v1.11.0 已正式发布；用户于 2026-08-12 明确要求把其后的 P1-P3、夸克 HLS/离线缓存、文件夹管理和大批量导入修复升级为 v1.12.0 并发布。发布完成前仍按候选处理，不得提前写成正式 Release。
+
+### 2026-08-12 文件夹管理与大批量导入候选
+
+- 移动、重命名文件夹不再触发全媒体库的本地视频元数据扫描；先更新界面，再只持久化文件夹层级，因此包含 200+ 视频的文件夹操作不再等待全部视频重新解析。
+- 子文件夹按名称排序使用中文 Collator 与数字自然排序；新增手动拖动多级排序、升降序切换和排序锁定。拖动仅在手动排序且未锁定时启用，原“向上/向下移动”作为兼容入口保留。
+- 排序锁会拦截拖动、向上/向下调整以及“移动文件夹”改变父级，提示“文件夹排序已锁定，请解除排序锁定后再移动”；模拟器已实际验证该提示，测试后恢复为未锁定。
+- 本地、百度、阿里及夸克导入统一改为串行后台任务；导入期间保留已有文件夹和视频列表，只在底部显示轻量的后台导入提示，不再把首页切到全屏加载/空白状态。
+- 仓库导入时复用已有媒体快照，用 URI 索引替代逐条线性查找，并且只为新增本地视频读取 `MediaMetadataRetriever`；五六百条新增记录不会连带重新扫描原有几百条视频。
+- 完整执行 `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；111/111 单元测试、Debug、未签名 Release和 Lint 通过。Debug APK SHA-256：`cb0ae6126036d8e410bd5869c85d5196c160a3d32e14177f3c575040990a3644`。
+- 最新 Debug APK 已覆盖安装到 MuMu Android 12 模拟器，原 441 条媒体和文件夹仍可见。尚未在真实手机重新执行一次 3 个文件夹/五六百条本地视频导入，因此该规模的最终耗时仍需用户用原数据验收。
 
 ## 1. 项目目标
 
-Android 手机/平板播放器，复刻并持续优化鸿蒙版 SweetVideo 的高密度布局和播放器交互。服务本地课程媒体、百度网盘和阿里云盘挂载播放，重点保证网盘拖动、续播、远程封面、可靠离线缓存与旧数据兼容。
+Android 手机/平板播放器，复刻并持续优化鸿蒙版 SweetVideo 的高密度布局和播放器交互。服务本地课程媒体、百度网盘、阿里云盘和实验性夸克网盘挂载播放，重点保证网盘拖动、续播、远程封面、可靠离线缓存与旧数据兼容。
 
 ## 2. v1.11.0 发布内容
 
@@ -23,7 +33,7 @@ Android 手机/平板播放器，复刻并持续优化鸿蒙版 SweetVideo 的�
 - 阿里云盘支持视频和 MP3、M4A、AAC、FLAC、WAV、OGG/OGA、Opus 等音频的目录浏览、单选、全选、递归导入、在线播放、真实拖动、手势拖动、续播、远程取帧、清晰度标签、离线缓存和缓存队列重启恢复。
 - 阿里云盘缓存先通过本机只读 WebDAV 解析 HTTPS 下载地址，再由 Android 系统下载服务获取；直链不携带本机 Basic Authorization，并请求 `Accept-Encoding: identity`。这降低本机 WebDAV 的启动/重连等待，但不能承诺达到官方网盘 App 的多线程下载峰值。
 - 夸克网盘实验性扫码挂载：使用夸克 App 扫码，不提供 WebDAV、Cookie 或手工 Token；支持目录、整文件夹递归导入、播放、续播、封面、清晰度和离线缓存。
-- 夸克媒体改用转码线路，优先 `super`（约 1080P）并逐级回退；旧挂载原地迁移并保留进度与已完成缓存。该线路尚未完成第二轮真机验收，继续按实验功能发布。
+- 夸克媒体改用转码线路，优先 `super`（约 1080P）并逐级回退；旧挂载原地迁移并保留进度与已完成缓存。MuMu Android 12 已完成在线 HLS、两类离线线路和本地合并文件回归，但逆向接口、第三方令牌交换、账号风控和 CDN 限速边界不变，继续按实验功能处理。
 - 首页先显示本地快照并后台恢复网盘；阿里和夸克播放、元数据与缓存解析新鲜 HTTPS 直链，封面/清晰度分批回填，卡在 0 秒时自动刷新地址。
 - 侧栏子文件夹默认折叠，仅在点击后展开当前路径；清晰度探测公平分批且可从文件名补全；大列表、侧栏树、缓存状态更新和毛玻璃层已做流畅度优化。
 - 文件夹卡片为两层玻璃结构，白色方块和底角硬件阴影已针对验收设备处理。文件夹自定义封面未恢复。
@@ -73,7 +83,7 @@ Android 手机/平板播放器，复刻并持续优化鸿蒙版 SweetVideo 的�
 
 ## 5. 当前版本、构建与发布证据
 
-- `app/build.gradle.kts`：`versionName = "1.11.0-hd"`，`versionCode = 18`，仅 `arm64-v8a`。
+- `app/build.gradle.kts`：当前发布候选为 `versionName = "1.12.0-hd"`，`versionCode = 19`，仅 `arm64-v8a`；下列 v1.11.0 记录保留为历史发布证据。
 - 发布 APK：`outputs/SweetVideo-HD-v1.11.0.apk`（本地 `outputs/` 未跟踪，不提交），80,790,451 bytes。
 - APK SHA-256：`e0f074091996e88a4ec6027665c6c676b9811f550026d972acffd9ba9b95857a`。
 - APK 签名：apksig 独立校验通过，v2 有效；证书 SHA-256：`33e30a011d9f80fad340aa6496f2e2acbbfd119569ad9b3111fcdc6be69d5904`，与 v1.10.0 一致，可覆盖升级。
@@ -138,12 +148,63 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 - 完整执行 `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；101/101 单元测试通过，Debug、未签名 Release 和 Lint 均通过。
 - 复测包：`outputs/SweetVideo-HD-Quark-streaming-playback-cache-fix-debug-20260810.apk`，SHA-256 `36f0f5974150ccdb97eb1a7b59e60295321dd2eaf4e407c8f5b5c9d7e2c669bd`。包名、versionCode、versionName 仍为 `cn.yebing.sweetvideo.android`、17、`1.10.0-hd`；尚未真实账号复测转码端点的起播、连续播放和 CDN 吞吐，不能发布。
 
+### 2026-08-11 P1-P3 共 20 项一次性优化候选
+
+用户同意把模拟器全面测试报告中的 P1-P3 20 项一次性落地。本轮没有升级版本号、提交、推送或发布，保留 `outputs/` 和用户补丁文件的未跟踪状态。
+
+#### P1：播放与缓存（1-7）
+
+1. 网盘视频单击后即保持播放请求，播放器准备完成会自动起播，不再需要第二次点击。
+2. 播放页增加明确的“正在缓冲/已等待/正在优化线路”状态，播放键在准备期同步显示进度。
+3. 云视频首播卡住和播放中连续缓冲分别触发受控的直链刷新，刷新时保留续播/拖动目标。
+4. Media3 网络层改用共享 OkHttp 连接池，支持连接复用、重定向和更合理的读超时。
+5. 播放缓冲窗口扩大，并提高起播与重新缓冲阈值，降低“播几秒卡几十秒”的概率。
+6. 阿里/夸克解析后的媒体直链短时复用；重新授权、断开或重连时按账号失效，避免重复启动服务与解析。
+7. 离线缓存状态增加来源、实时平均速度、已下载字节和预计剩余时间；失败重试会重置测速基线。
+
+#### P2：加载、元数据与大数据量（8-14）
+
+8. 网盘打开过程不再占用全页加载状态，首页保留本地快照并显示轻量的底部打开提示。
+9. 无本地快照的首屏改为骨架屏，避免长时间空白或只有一个不明转圈。
+10. 远程直链/服务端缩略图一取得即先更新卡片，宽高和时长在后台继续探测，缩短封面等待。
+11. 元数据批次从 12 提升到 24、间隔缩短、失败尝试增加，改善大文件夹封面和清晰度回填。
+12. 内嵌 OpenList 内存上限从 64MB 调到 48MB、内部并发从 16 调到 8，降低后台常驻资源争抢。
+13. 已删除或失效的当前文件夹会自动回退到仍存在的父级/首页，不再停留在幽灵页面。
+14. 顶部文件夹标签会自动滚动到当前选中项，解决文件夹较多时选中项跑出可视区的问题。
+
+#### P3：交互与视觉（15-20）
+
+15. 搜索框输入后出现一键清除按钮，减少键盘删除操作。
+16. 排序菜单同时显示字段、升序/降序文字和方向箭头，当前规则不再只靠勾选推断。
+17. 视频播放进度由含义不明的小圆环改为线性进度条和百分比；不足 1% 显示 `<1%`。
+18. 提高浅色主题文件夹卡片的层级、边缘和阴影对比，增强可点击感。
+19. 阿里/夸克目录为空时显示专用空状态、说明和重试按钮；缓存空状态继续保留可执行引导。
+20. 横屏预览菜单收窄并限制操作区宽度；关于页支持纵向滚动并补充核心能力标签，沿用现有页面/文件夹/弹窗过渡动画。
+
+#### 构建与模拟器证据
+
+- `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；103/103 单元测试、Debug、未签名 Release 和 Lint 通过。日志仅有既有百度 WebView 弃用警告及本地 SDK Platform-Tools 许可提示。
+- 覆盖安装到 MuMu Android 12/API 32、ARM64 模拟器成功，原阿里/夸克账号、341 条媒体、本地封面、清晰度和播放进度均保留。
+- 夸克样本从约 01:16 续播，日志在首次网络请求后进入 READY；连续观察约 25 秒画面持续推进，无播放异常或循环缓冲。
+- 阿里样本从约 11:56 续播，约 11-12 秒进入 READY；这仍明显慢于夸克，说明当前瓶颈还包含阿里 CDN/大文件续播取段，不得宣称所有账号都已达到秒开。
+- 当前模拟器样本的阿里和夸克列表均能立即显示封面、时长与 1080P；缓存速度/ETA 展示代码已构建通过，但本轮未重新创建会改变用户缓存队列的新任务。
+
+### 2026-08-11 夸克 HLS 播放与双线路缓存专项
+
+- 真机日志定位到转码地址为 `media.m3u8`，原 APK 未包含 `androidx.media3:media3-exoplayer-hls`，播放会触发 `HlsMediaSource.Factory` 类缺失并卡在 0 秒；本地候选已补齐同版本 Media3 HLS 模块，在线 HLS 可正常出画面。
+- 缓存不再把所有夸克地址交给单连接 DownloadManager。地址支持 HTTP Range 时走 3 路不重叠分段、分片续传和原子合并；Range 探测返回普通 HLS 清单时，解析 TS 列表并并发下载、按原顺序合并为可离线播放文件。最终 HLS 并发设为 8，已完成分片跨进程保留，取消任务会删除临时分片。
+- 系统下载完成时额外检查 `#EXTM3U` 文件头，禁止把约 70KB 的播放清单误标为完整缓存。HLS 总大小未知时只展示实际已下载量和速度，完成后再显示真实文件大小，避免用网盘源文件大小给出错误百分比和 ETA。
+- 缓存解析每次强制获取新夸克直链，减少短期签名地址过期或旧线路复用；Range/HLS 两种线路均沿用 QuarkTV User-Agent。加密 HLS、`EXT-X-BYTERANGE` 和初始化分片清单会明确失败，不生成损坏缓存。
+- MuMu Android 12 实测：支持 Range 的样本 11 秒下载约 63MB、界面约 6MB/s；之后通过长按取消，任务和 `.quark.part`/合并临时文件均清理。另一不支持 Range 的样本包含 147 个 TS 分片，4 路阶段稳定约 821-885KB/s，最终生成 70,747,972-byte 离线文件；该文件 5 秒内出画面、继续播放 12 秒无错误，日志中网络请求为 0。最终 8 路设置仍需在另一个 HLS 样本重新记录峰值，不能把 4 路实测值写成 8 路结果。
+- 完整执行 `clean testDebugUnitTest assembleDebug lintDebug assembleRelease`：BUILD SUCCESSFUL，102 个 Gradle 任务完成；109/109 单元测试、Debug、未签名 Release 和 Lint 通过。日志仅有既有百度 WebView 弃用警告及项目本地 SDK Platform-Tools 许可提示。
+- 本轮只修改本地候选，没有升级版本、提交、推送或发布。模拟器中保留了两条本轮验证完成的夸克离线缓存；第三条测速任务已通过应用 UI 取消并确认无临时分片残留。
+
 #### 下一步真机复测准备
 
 - 设备要求：Android 8.0+、ARM64，开启开发者选项和 USB 调试；USB 模式选择“文件传输”，在设备端确认该电脑的调试授权。部分小米、OPPO、vivo 设备还需打开“USB 安装”或对应安全调试开关；不需要 Root。
 - 覆盖安装，不卸载旧 APP、不清除数据，以验证稳定媒体 URI、播放进度、封面、清晰度、账号会话和离线缓存迁移。夸克扫码由用户本人在设备上完成，不收集账号密码、Cookie、Token 或二维码内容；实验接口优先使用隔离测试账号。
 - 网络条件：使用日常稳定 Wi-Fi，测试期间关闭省电模式、VPN、代理和其他下载任务，允许 APP 后台网络；缓存并发先设为 `1`，用同一问题视频测单任务吞吐。
-- 当前主机环境没有可用的 `adb`，项目本地 SDK 构建时也提示 Platform-Tools 未安装/许可未接受。开始直连真机前必须先安装或提供 Android Platform-Tools，并以 `adb devices` 显示 `device` 作为开测条件。
+- 当前项目本地 SDK 仍提示 Platform-Tools 未安装/许可未接受，但 MuMu 自带 ADB 可用：`/Applications/MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb`。连接其他真机仍应以对应 `adb devices` 显示 `device` 作为开测条件。
 
 #### 真机验收步骤和通过标准
 
@@ -155,7 +216,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 6. 强制结束并重新打开 APP，确认缓存任务恢复；再模拟夸克掉线并重新扫码，确认旧挂载媒体可以继续播放，播放记忆、封面和清晰度仍保留。
 7. 同步采集 `adb logcat` 中 `SweetVideoPlayer`、Media3、DownloadManager 和 OpenList 相关事件。若新转码线路仍慢，先区分账号/CDN限速、转码地址不可用、请求头/Range异常和播放器缓冲策略，不要仅继续缩短 UI 缓冲时间。
 
-用户已明确要求把当前候选作为 v1.11.0 发布；发布后仍保持夸克“实验”标识并继续真机验收。真实 CDN 和账号权益造成的限速不能仅凭构建、单元测试或 GitHub Release 判定已解决。
+用户已明确要求把当前候选升级为 v1.12.0 发布；发布后仍保持夸克“实验”标识并继续真机验收。真实 CDN 和账号权益造成的限速不能仅凭构建、单元测试或 GitHub Release 判定已解决。
 
 ## 6. 关键文件地图
 
@@ -166,6 +227,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 | `SweetVideoViewModel.kt` | 全局状态、网盘元数据、缓存业务编排、阿里云盘直链缓存解析。 |
 | `data/VideoRepository.kt` | 本地/网盘视频、文件夹、进度、快照与旧数据迁移。 |
 | `data/OfflineCacheManager.kt` | DownloadManager 协调、持久缓存状态机、恢复、重试和索引。 |
+| `data/QuarkParallelDownloader.kt` | 夸克 Range 三路下载、HLS 分片并发、断点续传、合并与清理。 |
 | `data/OfflineCacheQueueReceiver.kt` | 系统事件后缓存队列唤醒与阿里云盘直链恢复。 |
 | `cloud/baidu/` | 百度 OAuth、会话保护、目录、直链和媒体元数据。 |
 | `cloud/webdav/` | WebDAV 账号、PROPFIND、递归目录、播放地址及缓存下载地址解析。 |
@@ -192,6 +254,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 - 阿里云盘授权/令牌续期依赖 `api.oplist.org`。服务不可用、限流或接口变化时，首次授权或后续续期可能失败，需要重新授权或调整方案。
 - 网盘清晰度取决于远程元数据；网络或服务端不返回宽高时，标签可能延迟或缺失。音频不显示 720P/1080P 标签属于预期。
 - 缓存/在线播放速度由文件编码、网络、CDN、网盘接口与账号权益共同决定；SVIP 不保证第三方开放接口获得官方 App 的多线程峰值。
+- 夸克转码缓存目前验证了普通 TS HLS 和可 Range 的完整媒体。加密 HLS、字节范围 HLS、fMP4 初始化分片会安全失败并提示，尚未实现离线合并；遇到这些清单必须保留样本日志后再扩展，不能回退为只缓存播放清单。
 - 当前正式包只支持 ARM64，约 77 MB；不支持 32 位 ARM 或 x86 模拟器。大列表和多任务缓存仍建议在 100/500 视频、60+ 任务的真实设备场景持续观察。
 
 ## 9. 不可突破的约束
@@ -199,6 +262,6 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
 - 保持 Android 8.0+（minSdk 26），不要随意提高 minSdk。
 - 必须兼容本地视频、网盘视频、播放进度、文件夹、旧离线缓存索引和缓存任务；删除缓存只能删本地文件，不能删播放记录或网盘源文件。
 - 已缓存媒体在退出或切换百度账号后仍应可播放；移动缓存文件时必须同步更新索引。
-- 不恢复拖动文件夹排序；当前交互为长按后“向上移动/向下移动”。
+- 文件夹支持手动拖动排序，并保留长按后的“向上移动/向下移动”作为兼容入口；排序锁定时任何文件夹顺序或父级移动都必须被拦截。
 - 不删除或清空 `outputs/`、`dist/`、`PROJECT_HANDOFF.md`、`local.properties` 或其他用户文件；不执行 `git reset --hard`、破坏性 checkout 或清理未跟踪文件。
 - 保留 GPL-3.0、NOTICE、原作者“白细胞一般兵”和 QQ 群 973792610 的署名。

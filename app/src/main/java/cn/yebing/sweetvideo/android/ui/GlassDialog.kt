@@ -167,12 +167,12 @@ fun PreviewMenuDialog(
                 if (landscape) {
                     Row(
                         verticalAlignment = Alignment.Top,
-                        modifier = Modifier.fillMaxWidth(0.88f).widthIn(max = 820.dp)
+                        modifier = Modifier.fillMaxWidth(0.82f).widthIn(max = 720.dp)
                     ) {
                         GlassSurface(Modifier.weight(1f)) { preview() }
                         Spacer(Modifier.width(12.dp))
                         GlassSurface(
-                            Modifier.widthIn(min = 260.dp, max = 320.dp)
+                            Modifier.widthIn(min = 248.dp, max = 288.dp)
                                 .heightIn(max = availableHeight * 0.9f)
                         ) {
                             Column(
@@ -191,7 +191,7 @@ fun PreviewMenuDialog(
                         GlassSurface(Modifier.fillMaxWidth()) { preview() }
                         Spacer(Modifier.height(10.dp))
                         GlassSurface(
-                            Modifier.fillMaxWidth(0.66f)
+                            Modifier.fillMaxWidth(0.76f)
                                 .heightIn(max = availableHeight * 0.58f)
                         ) {
                             Column(

@@ -53,7 +53,8 @@ class OfflineCacheQueueReceiver : BroadcastReceiver() {
                                 if (embedded) {
                                     val location = embeddedOpenList.resolveMediaLocation(
                                         requireNotNull(identity.remoteAccountId),
-                                        path
+                                        path,
+                                        forceRefresh = identity.sourceType == VideoSourceType.QUARK_TV
                                     ).location
                                     CloudDownloadLocation(
                                         url = location.url,

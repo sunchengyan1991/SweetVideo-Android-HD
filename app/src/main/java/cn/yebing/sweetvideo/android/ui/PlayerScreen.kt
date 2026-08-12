@@ -73,6 +73,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -121,8 +122,8 @@ import androidx.media3.common.Timeline
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -134,9 +135,14 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.yebing.sweetvideo.android.model.VideoItem
 import cn.yebing.sweetvideo.android.model.VideoSourceType
+import cn.yebing.sweetvideo.android.model.cloudLabel
 import cn.yebing.sweetvideo.android.model.isWebDav
 import cn.yebing.sweetvideo.android.model.formatDuration
 import kotlinx.coroutines.delay
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -168,7 +174,21 @@ fun PlayerScreen(
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
             .setTsExtractorTimestampSearchBytes(32 * 1024 * 1024)
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+        val networkDispatcher = Dispatcher().apply {
+            maxRequests = 12
+            maxRequestsPerHost = 6
+        }
+        val httpClient = OkHttpClient.Builder()
+            .dispatcher(networkDispatcher)
+            .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val httpDataSourceFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent(
                 if (video.sourceType.isWebDav) {
                     "SweetVideo-Android/1.0 WebDAV"
@@ -177,9 +197,6 @@ fun PlayerScreen(
                 }
             )
             .setDefaultRequestProperties(video.requestHeaders)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(60_000)
             .setTransferListener(
                 object : TransferListener {
                     override fun onTransferInitializing(
@@ -226,10 +243,10 @@ fun PlayerScreen(
         )
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15_000,
-                90_000,
-                1_500,
-                4_000
+                30_000,
+                120_000,
+                2_000,
+                5_000
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(120_000, true)
@@ -247,6 +264,10 @@ fun PlayerScreen(
     var controlsLocked by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
+    var playRequested by remember { mutableStateOf(true) }
+    var playbackState by remember { mutableIntStateOf(Player.STATE_IDLE) }
+    var bufferingStartedAt by remember(video.uri) { mutableLongStateOf(0L) }
+    var bufferingElapsedMs by remember(video.uri) { mutableLongStateOf(0L) }
     var currentPosition by remember {
         mutableLongStateOf(
             if (usesRemoteCloudStreaming(video)) 0 else video.positionMs
@@ -415,7 +436,7 @@ fun PlayerScreen(
             .setSubtitleConfigurations(listOf(subtitle))
             .build()
         val resumeAt = player.currentPosition
-        val resumePlaying = player.isPlaying
+        val resumePlaying = player.playWhenReady
         player.setMediaItem(mediaItem, resumeAt)
         player.prepare()
         player.playWhenReady = resumePlaying
@@ -427,15 +448,28 @@ fun PlayerScreen(
                 playing = isPlaying
             }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                playRequested = playWhenReady
+            }
+
+            override fun onPlaybackStateChanged(stateValue: Int) {
+                playbackState = stateValue
+                if (stateValue == Player.STATE_BUFFERING) {
+                    if (bufferingStartedAt == 0L) {
+                        bufferingStartedAt = SystemClock.elapsedRealtime()
+                    }
+                } else {
+                    bufferingStartedAt = 0L
+                    bufferingElapsedMs = 0L
+                }
                 if (
-                    playbackState == Player.STATE_BUFFERING &&
+                    stateValue == Player.STATE_BUFFERING &&
                     player.currentPosition.coerceAtLeast(0) <= CLOUD_STARTUP_POSITION_LIMIT_MS
                 ) {
                     if (startupBufferingStartedAt == 0L) {
                         startupBufferingStartedAt = SystemClock.elapsedRealtime()
                     }
-                } else if (playbackState == Player.STATE_READY) {
+                } else if (stateValue == Player.STATE_READY) {
                     startupBufferingStartedAt = 0L
                 }
                 duration = maxOf(
@@ -444,12 +478,12 @@ fun PlayerScreen(
                     1
                 )
                 if (
-                    playbackState == Player.STATE_READY &&
+                    stateValue == Player.STATE_READY &&
                     pendingCloudSeekPosition < 0
                 ) {
                     cloudRefreshAttempts = 0
                 }
-                if (playbackState == Player.STATE_READY) {
+                if (stateValue == Player.STATE_READY) {
                     Log.d(
                         PLAYER_LOG_TAG,
                         "ready position=${player.currentPosition} " +
@@ -458,7 +492,7 @@ fun PlayerScreen(
                     )
                     enforcePendingCloudSeek()
                 }
-                if (playbackState == Player.STATE_ENDED) {
+                if (stateValue == Player.STATE_ENDED) {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index >= 0 && index < playlist.lastIndex) {
                         selectVideo(playlist[index + 1])
@@ -626,6 +660,29 @@ fun PlayerScreen(
                 1
             )
             delay(350)
+            bufferingElapsedMs = if (bufferingStartedAt > 0L) {
+                SystemClock.elapsedRealtime() - bufferingStartedAt
+            } else {
+                0L
+            }
+            if (
+                shouldRetryCloudRebuffer(
+                    remoteStreaming = usesRemoteCloudStreaming(activeVideo),
+                    playbackState = player.playbackState,
+                    playWhenReady = player.playWhenReady,
+                    elapsedBufferingMs = bufferingElapsedMs,
+                    positionMs = safePosition()
+                )
+            ) {
+                bufferingStartedAt = SystemClock.elapsedRealtime()
+                retryCloudPlaybackAt(
+                    cloudPlaybackRecoveryPosition(
+                        pendingSeekPositionMs = pendingCloudSeekPosition,
+                        uiPositionMs = currentPosition,
+                        playerPositionMs = safePosition()
+                    )
+                )
+            }
         }
     }
 
@@ -798,6 +855,57 @@ fun PlayerScreen(
         )
 
         AnimatedVisibility(
+            visible = playbackState == Player.STATE_BUFFERING && playRequested,
+            enter = fadeIn(tween(180)) + scaleIn(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 430f),
+                initialScale = 0.96f
+            ),
+            exit = fadeOut(tween(140)) + scaleOut(tween(160), targetScale = 0.97f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.68f),
+                contentColor = Color.White,
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 15.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.22f),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Column {
+                        Text(
+                            when {
+                                currentPosition <= CLOUD_STARTUP_POSITION_LIMIT_MS ->
+                                    "正在连接${activeVideo.sourceType.cloudLabel}"
+                                bufferingElapsedMs >= 6_000L -> "网络较慢，正在自动优化线路"
+                                else -> "正在缓冲，马上继续播放"
+                            },
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            if (bufferingElapsedMs >= 1_000L) {
+                                "已等待 ${bufferingElapsedMs / 1_000} 秒"
+                            } else {
+                                "正在准备视频数据"
+                            },
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
             visible = gestureKind != null,
             enter = fadeIn(tween(160)) + scaleIn(
                 animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
@@ -966,6 +1074,8 @@ fun PlayerScreen(
                 currentPosition = currentPosition,
                 duration = duration,
                 playing = playing,
+                playRequested = playRequested,
+                buffering = playbackState == Player.STATE_BUFFERING,
                 speed = speed,
                 resizeMode = resizeMode,
                 fullscreenFill = fullscreenFill,
@@ -973,7 +1083,9 @@ fun PlayerScreen(
                 hasNext = playlist.indexOfFirst { it.uri == activeVideo.uri } in
                     0 until playlist.lastIndex,
                 onSeek = ::seekToPosition,
-                onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
+                onPlayPause = {
+                    if (player.playWhenReady) player.pause() else player.play()
+                },
                 onPrevious = {
                     val index = playlist.indexOfFirst { it.uri == activeVideo.uri }
                     if (index > 0) selectVideo(playlist[index - 1])
@@ -1100,6 +1212,8 @@ private fun PlayerBottomControls(
     currentPosition: Long,
     duration: Long,
     playing: Boolean,
+    playRequested: Boolean,
+    buffering: Boolean,
     speed: Float,
     resizeMode: Int,
     fullscreenFill: Boolean,
@@ -1179,11 +1293,21 @@ private fun PlayerBottomControls(
                 ),
                 modifier = Modifier.size(58.dp)
             ) {
-                Icon(
-                    if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (playing) "暂停" else "播放",
-                    modifier = Modifier.size(34.dp)
-                )
+                if (buffering && playRequested) {
+                    CircularProgressIndicator(
+                        color = Color.Black,
+                        trackColor = Color.Black.copy(alpha = 0.18f),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(27.dp)
+                    )
+                } else {
+                    Icon(
+                        if (playing || playRequested) Icons.Rounded.Pause
+                        else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playing || playRequested) "暂停" else "播放",
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
             }
             PlayerIconButton(Icons.Rounded.FastForward, "快进 10 秒", onForward)
             PlayerIconButton(Icons.Rounded.SkipNext, "下一个", onNext, hasNext)
@@ -1497,6 +1621,18 @@ internal fun shouldRetryCloudStartup(
     observedPositionMs <= CLOUD_STARTUP_POSITION_LIMIT_MS &&
     elapsedBufferingMs >= CLOUD_STARTUP_RETRY_MS
 
+internal fun shouldRetryCloudRebuffer(
+    remoteStreaming: Boolean,
+    playbackState: Int,
+    playWhenReady: Boolean,
+    elapsedBufferingMs: Long,
+    positionMs: Long
+): Boolean = remoteStreaming &&
+    playWhenReady &&
+    playbackState == Player.STATE_BUFFERING &&
+    positionMs > CLOUD_STARTUP_POSITION_LIMIT_MS &&
+    elapsedBufferingMs >= CLOUD_REBUFFER_RETRY_MS
+
 internal fun classifyPlayerGesture(
     startX: Float,
     startY: Float,
@@ -1582,6 +1718,7 @@ private const val MAX_CLOUD_SEEK_RECOVERY_ATTEMPTS = 2
 private const val MAX_PLAYER_SEEK_ENFORCEMENT_ATTEMPTS = 3
 private const val CLOUD_STARTUP_POSITION_LIMIT_MS = 500L
 private const val CLOUD_STARTUP_RETRY_MS = 12_000L
+private const val CLOUD_REBUFFER_RETRY_MS = 10_000L
 private const val SEEK_GESTURE_START_Y_FRACTION = 0.5f
 private const val GESTURE_DIRECTION_LOCK_RATIO = 1.2f
 private const val VERTICAL_GESTURE_SENSITIVITY = 1.8f

@@ -428,6 +428,43 @@ private fun EmbeddedCloudPickerDialog(
                         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
+                    } else if (files.isEmpty()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp)
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = MaterialTheme.shapes.extraLarge,
+                                modifier = Modifier.size(76.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(38.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                "这个文件夹是空的",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 16.dp)
+                            )
+                            Text(
+                                "没有发现可导入的视频、音频或子文件夹",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 12.dp)
+                            )
+                            TextButton(onClick = { load(currentPath) }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null)
+                                Text("重新加载", modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
                     } else {
                         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                             items(files, key = WebDavCloudFile::path) { file ->
